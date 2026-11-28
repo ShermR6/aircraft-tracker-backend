@@ -309,13 +309,13 @@ def test_adsb_is_not_asked_again_until_its_allowance_allows(monkeypatch):
         trk._adsb_next_ok = 0.0
 
 
-# ── FlyItalyADSB first, adsb.lol as the backup ───────────────────────────────
+# ── FlyItalyADSB every cycle, adsb.lol spread over its allowance ────────────
 
 def _network(monkeypatch, fia_answer, fia_ok=True):
     """Drives fetch_network with stand-ins; returns the adsb.lol asks."""
     t._setup(monkeypatch, rings=(10, 2))
     trk = api.main.tracker
-    trk._adsb_sent = []
+    trk._adsb_sent, trk._adsb_left, trk._adsb_reset_at = [], None, 0.0
     asked = []
 
     async def fia(icaos):
@@ -337,21 +337,15 @@ def _state(trk, **st):
         {"last_update": _dt.now(), "last_distance": 4.0, "on_ground": False, "landed": False}, **st)
 
 
-def test_adsb_lol_is_not_asked_while_flyitaly_has_the_aircraft(monkeypatch):
-    trk, asked = _network(monkeypatch, {t.ICAO: {"hex": t.ICAO, "seen_pos": 2}})
-    _state(trk)
-    lookup, ok = asyncio.run(trk.fetch_network([t.ICAO]))
-    assert ok and asked == [] and lookup[t.ICAO]["_src"] == "FlyItalyADSB"
+def _ago(seconds):
+    import time as _time
+    return _time.monotonic() - seconds
 
 
-def test_adsb_lol_backs_up_an_aircraft_flyitaly_lost_near_the_field(monkeypatch):
-    trk, asked = _network(monkeypatch, {"other1": {"hex": "other1", "seen_pos": 1}})
-    _state(trk, last_distance=1.5)
-    lookup, ok = asyncio.run(trk.fetch_network([t.ICAO, "other1"]))
-    assert asked == [[t.ICAO]] and lookup[t.ICAO]["_src"] == "adsb.lol"
+AIRBORNE = {t.ICAO: {"hex": t.ICAO, "seen_pos": 2, "alt_baro": 2500}}
 
 
-def test_a_parked_or_long_gone_aircraft_is_not_worth_a_backup_request(monkeypatch):
+def test_nothing_flying_costs_no_adsb_lol_requests(monkeypatch):
     from datetime import datetime as _dt, timedelta as _td
     trk, asked = _network(monkeypatch, {})
     _state(trk, on_ground=True)
@@ -361,33 +355,86 @@ def test_a_parked_or_long_gone_aircraft_is_not_worth_a_backup_request(monkeypatc
     assert asked == []
 
 
-def test_a_cross_country_flyitaly_lost_is_backed_up_every_five_minutes(monkeypatch):
-    """N96299 on 28 Nov: FlyItalyADSB lost it near Melissa, 27 nm out, and
-    adsb.lol was never asked because it was not near the field."""
+def test_while_something_flies_adsb_lol_is_asked_on_its_turn(monkeypatch):
+    trk, asked = _network(monkeypatch, AIRBORNE)
+    lookup, ok = asyncio.run(trk.fetch_network([t.ICAO]))
+    assert ok and asked == [[t.ICAO]]
+    asyncio.run(trk.fetch_network([t.ICAO]))
+    assert len(asked) == 1, "not again before its turn"
+
+
+def test_the_pace_spends_what_is_left_by_the_reset(monkeypatch):
     import time as _time
+    trk, asked = _network(monkeypatch, AIRBORNE)
+    trk._adsb_left = 100 + tracker_mod.ADSB_SPARE
+    trk._adsb_reset_at = _time.monotonic() + 10_000        # 100 s apart
+    trk._adsb_sent = [_ago(90)]
+    asyncio.run(trk.fetch_network([t.ICAO]))
+    assert asked == []
+    trk._adsb_sent = [_ago(110)]
+    asyncio.run(trk.fetch_network([t.ICAO]))
+    assert len(asked) == 1
+    trk._adsb_left, trk._adsb_sent = 400, [_ago(35)]        # plenty left: every cycle or so
+    asyncio.run(trk.fetch_network([t.ICAO]))
+    assert len(asked) == 2
+
+
+def test_an_aircraft_lost_near_the_field_does_not_wait_its_turn(monkeypatch):
+    trk, asked = _network(monkeypatch, {"other1": {"hex": "other1", "seen_pos": 1}})
+    _state(trk, last_distance=1.5)
+    trk._adsb_sent = [_ago(61)]                             # its turn would be 180 s
+    lookup, _ = asyncio.run(trk.fetch_network([t.ICAO, "other1"]))
+    assert asked == [[t.ICAO, "other1"]] and lookup[t.ICAO]["_src"] == "adsb.lol"
+    trk._adsb_sent = [_ago(30)]
+    asyncio.run(trk.fetch_network([t.ICAO, "other1"]))
+    assert len(asked) == 1, "at most once a minute"
+
+
+def test_a_cross_country_flyitaly_lost_is_still_asked(monkeypatch):
+    """N96299 on 28 Nov: FlyItalyADSB lost it near Melissa, 27 nm out."""
     trk, asked = _network(monkeypatch, {})
     _state(trk, last_distance=27.0)
     lookup, _ = asyncio.run(trk.fetch_network([t.ICAO]))
     assert asked == [[t.ICAO]] and lookup[t.ICAO]["_src"] == "adsb.lol"
-    trk._adsb_sent = [_time.monotonic() - 120]           # asked 2 minutes ago
-    asyncio.run(trk.fetch_network([t.ICAO]))
-    assert len(asked) == 1, "not again within 5 minutes"
-    trk._adsb_sent = [_time.monotonic() - 120] * (tracker_mod.ADSB_DAILY_BUDGET - tracker_mod.BACKUP_NEAR_RESERVE)
-    trk._adsb_sent[-1] -= 600
-    asyncio.run(trk.fetch_network([t.ICAO]))
-    assert len(asked) == 1, "the reserve is kept for aircraft near the field"
 
 
-def test_when_flyitaly_fails_adsb_lol_is_asked_once_a_minute(monkeypatch):
-    trk, asked = _network(monkeypatch, {}, fia_ok=False)
-    assert asyncio.run(trk.fetch_network([t.ICAO]))[1] is True
-    asyncio.run(trk.fetch_network([t.ICAO]))
-    assert asked == [[t.ICAO]]
-
-
-def test_adsb_lol_stays_within_its_daily_budget(monkeypatch):
-    trk, asked = _network(monkeypatch, {}, fia_ok=False)
+def test_the_spare_is_kept_and_a_reset_brings_a_fresh_allowance(monkeypatch):
     import time as _time
-    trk._adsb_sent = [_time.monotonic() - 3600] * tracker_mod.ADSB_DAILY_BUDGET
+    trk, asked = _network(monkeypatch, {})
+    _state(trk, last_distance=1.5)                          # urgent
+    trk._adsb_left, trk._adsb_reset_at = tracker_mod.ADSB_SPARE, _time.monotonic() + 3600
     asyncio.run(trk.fetch_network([t.ICAO]))
     assert asked == []
+    trk._adsb_reset_at = _time.monotonic() - 1                # the count has reset
+    trk._adsb_sent = [_ago(120)] * tracker_mod.ADSB_DAILY_BUDGET
+    asyncio.run(trk.fetch_network([t.ICAO]))
+    assert len(asked) == 1
+
+
+def test_without_an_answer_yet_it_keeps_to_the_daily_budget(monkeypatch):
+    trk, asked = _network(monkeypatch, {}, fia_ok=False)
+    trk._adsb_sent = [_ago(3600)] * tracker_mod.ADSB_DAILY_BUDGET
+    asyncio.run(trk.fetch_network([t.ICAO]))
+    assert asked == []
+
+
+class _Allowance(t._Session):
+    def __init__(self, *a, **k):
+        pass
+
+    def get(self, url, timeout=None):
+        r = t._Resp(200, {"ac": []})
+        r.headers = {"x-ratelimit-limit": "500, 500;w=86400", "x-ratelimit-remaining": "123", "x-ratelimit-reset": "3600"}
+        return r
+
+
+def test_each_answer_updates_what_is_left(monkeypatch):
+    _reset()
+    monkeypatch.setattr(tracker_mod.aiohttp, "ClientSession", _Allowance)
+    trk = api.main.tracker
+    trk._adsb_next_ok, trk._adsb_left = 0.0, None
+    try:
+        assert asyncio.run(trk.fetch_adsb(["abc123"]))[1] is True
+        assert trk._adsb_left == 123
+    finally:
+        trk._adsb_left = None
