@@ -223,6 +223,8 @@ class AirportConfig(Base):
     # Landing and takeoff alerts at other airports too, named after them
     # (web app, Alerts page). Off: only within 15 nm of this field.
     away_field_alerts = deferred(Column(Boolean, nullable=True))
+    # Which other airports those are: ["KGLE", "52F"].
+    away_airports = deferred(Column(JSON, nullable=True))
 
     # Quiet hours
     quiet_hours_enabled = Column(Boolean, default=True)

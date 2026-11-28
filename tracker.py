@@ -72,11 +72,13 @@ INBOUND_TRACK_DEG = 75.0
 # off. N80896 on 28 Nov: crossed 5 nm at 11:46, was sent out to ~8.6 nm on
 # an extended downwind and "crossed 5 nm" again at 11:57.
 RING_REPEAT_MINUTES = 20
-# Landings and takeoffs within this distance of the account's field are its
-# own; farther out they are sent only with away_field_alerts on, named after
-# the airport they happened at (N20381 on 28 Nov: five "took off from KDTO"
-# for touch-and-goes at KGLE, 27 nm away, and no landings).
-HOME_FIELD_NM = 15.0
+# Landings and takeoffs are placed at the airport they happened at (see
+# UserTracker.event_field): the account's own field always alerts; another
+# airport only with away_field_alerts on and that airport in away_airports,
+# named after it. N20381 on 28 Nov: five "took off from KDTO" for
+# touch-and-goes at KGLE, 27 nm away. A spot this close to the field's
+# reference point is the field itself, whatever airport is nearer.
+AT_HOME_FIELD_NM = 1.5
 
 
 def rearm_at(ring_nm: float) -> float:
@@ -422,12 +424,28 @@ class UserTracker:
             # Overnight span e.g. 23:00 → 06:00
             return now_str >= start_str or now_str <= end_str
 
-    def away_field(self, aircraft_data: dict, distance_nm: float) -> str:
-        """The airport a landing or takeoff away from the account's field
-        happened at, or how far from its field when no airport is that close."""
-        from airports import nearest_airport
-        ident = nearest_airport(aircraft_data.get('latitude'), aircraft_data.get('longitude'))
-        return ident or f"{distance_nm:.0f} nm from {self.config.get('airport_code') or 'your field'}"
+    def event_field(self, lat, lon):
+        """Where a landing or takeoff at (lat, lon) happened, as
+        (send an alert, airport to name). The account's own field gives
+        (True, None), so the alert names it as usual; one of its chosen other
+        airports, with away_field_alerts on, gives (True, its ident); anywhere
+        else (False, None)."""
+        from airports import AT_AIRPORT_NM, is_known, nearest_airport
+        if lat is None or lon is None:
+            return False, None
+        airspace = self.config['airspace']
+        home = (self.config.get('airport_code') or '').strip().upper()
+        from_home = self.haversine_distance(airspace['center_lat'], airspace['center_lon'], lat, lon)
+        ident = nearest_airport(lat, lon)
+        if from_home <= AT_HOME_FIELD_NM or (ident and ident.upper() == home):
+            return True, None
+        # No airport on the list here, or the account's field is not on it
+        # (a private strip, a custom code): the field's own point decides.
+        if (not ident or not is_known(home)) and from_home <= AT_AIRPORT_NM:
+            return True, None
+        if ident and self.config.get('away_field_alerts') and ident.upper() in self.config.get('away_airports', ()):
+            return True, ident
+        return False, None
 
     def should_notify(self, event_type: str, aircraft_id: str) -> bool:
         """Check if enough time has passed since last notification (cooldown)"""
@@ -608,9 +626,6 @@ class UserTracker:
             self.aircraft_state[aircraft_id]['max_distance'] = max_distance
 
 
-        home = distance_nm < HOME_FIELD_NM
-        report_here = home or bool(self.config.get('away_field_alerts'))
-
         # Takeoff: was on ground, now airborne.
         # Guard against stale on_ground flags from the API — if the flag flips while
         # the aircraft is already well above field elevation, it's not a real takeoff event.
@@ -629,9 +644,13 @@ class UserTracker:
             # RING_REPEAT_MINUTES, only the usual distance.
             for k in [k for k in self.last_notifications if k.startswith(f"{aircraft_id}_distance_")]:
                 del self.last_notifications[k]
-            if report_here and self.should_notify('takeoff', aircraft_id):
+            # Where it lifted off: its last position on the ground.
+            prev = self.aircraft_state.get(aircraft_id, {})
+            report, field = self.event_field(prev.get('latitude', aircraft_data['latitude']),
+                                             prev.get('longitude', aircraft_data['longitude']))
+            if report and self.should_notify('takeoff', aircraft_id):
                 notifications.append({
-                    **({} if home else {'airport': self.away_field(aircraft_data, distance_nm)}),
+                    **({'airport': field} if field else {}),
                     'type': 'takeoff',
                     'tail': callsign,
                     'distance': distance_nm,
@@ -641,12 +660,14 @@ class UserTracker:
                 })
             self.aircraft_state[aircraft_id]['landed'] = False
 
-        # Landing: was airborne, now on ground: at the account's field, or
-        # anywhere with away_field_alerts on.
-        if was_on_ground is False and on_ground and report_here:
+        # Landing: was airborne, now on ground, at the account's field or one
+        # of its chosen other airports (event_field).
+        report, field = (self.event_field(aircraft_data['latitude'], aircraft_data['longitude'])
+                         if was_on_ground is False and on_ground else (False, None))
+        if report:
             if self.should_notify('landing', aircraft_id):
                 notifications.append({
-                    **({} if home else {'airport': self.away_field(aircraft_data, distance_nm)}),
+                    **({'airport': field} if field else {}),
                     'type': 'landing',
                     'tail': callsign,
                     'distance': distance_nm,
@@ -733,6 +754,8 @@ class CloudAircraftTracker:
         # rolls the session back.
         runway_headings = read_optional_column(db, airport_config, "approach_runway_headings")
         away_field_alerts = bool(read_optional_column(db, airport_config, "away_field_alerts"))
+        from airports import clean_idents
+        away_airports = set(clean_idents(read_optional_column(db, airport_config, "away_airports")))
 
         aircraft = db.query(Aircraft).filter(
             Aircraft.user_id == user_id,
@@ -766,6 +789,7 @@ class CloudAircraftTracker:
             },
             'airport_code': airport_config.airport_code or '',
             'away_field_alerts': away_field_alerts,
+            'away_airports': away_airports,
             'notification_cooldown_minutes': 1,
             'quiet_hours': {
                 'enabled': airport_config.quiet_hours_enabled,

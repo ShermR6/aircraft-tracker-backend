@@ -63,8 +63,9 @@ ADSB = {"fail": False, "ac": []}
 AIRPORTS = []
 
 
-def _setup(monkeypatch, rings=(15, 10, 5, 2), corridor=None, away=False):
-    payload = dict(api.AIRPORT, alert_distances_nm=list(rings), away_field_alerts=away)
+def _setup(monkeypatch, rings=(15, 10, 5, 2), corridor=None, away=False, away_airports=()):
+    payload = dict(api.AIRPORT, alert_distances_nm=list(rings), away_field_alerts=away,
+                   away_airports=list(away_airports))
     if corridor is not None:
         payload.update(approach_corridor_enabled=True, approach_runway_heading=corridor, approach_runway_headings=[corridor])
     assert client.post("/api/airport/config", json=payload).status_code == 200
@@ -415,12 +416,35 @@ def test_pattern_work_at_another_airport_sends_nothing_by_default(monkeypatch):
     assert sent == []
 
 
-def test_with_away_alerts_on_laps_elsewhere_are_named_after_that_airport(monkeypatch):
-    sent = _setup(monkeypatch, rings=(10, 2), away=True)
-    assert client.get("/api/airport/config").json()["away_field_alerts"] is True
+def test_a_chosen_airport_alerts_named_after_itself(monkeypatch):
+    sent = _setup(monkeypatch, rings=(10, 2), away=True, away_airports=["kgle", "52F", "KGLE"])
+    cfg = client.get("/api/airport/config").json()
+    assert cfg["away_field_alerts"] is True and cfg["away_airports"] == ["KGLE", "52F"]
     away_laps()
     assert sent == ["landing", "takeoff", "landing", "takeoff"]
     assert set(AIRPORTS) == {"KGLE"}
+
+
+def test_an_airport_not_chosen_sends_nothing(monkeypatch):
+    sent = _setup(monkeypatch, rings=(10, 2), away=True, away_airports=["52F"])
+    away_laps()
+    assert sent == []
+
+
+def test_chosen_airports_wait_for_the_toggle(monkeypatch):
+    sent = _setup(monkeypatch, rings=(10, 2), away=False, away_airports=["KGLE"])
+    away_laps()
+    assert sent == []
+
+
+def test_the_home_field_is_its_own_however_far_out_a_ring_is(monkeypatch):
+    """No distance rule: a landing 20 nm out at an airport not chosen is not
+    the home field's, and the home field always is."""
+    _setup(monkeypatch, rings=(10, 2))
+    ut = main.tracker.user_trackers[UID]
+    assert ut.event_field(LAT0 + 0.01, LON0) == (True, None)                 # on the field
+    assert ut.event_field(33.6514, -97.197) == (False, None)                 # KGLE, not chosen
+    assert ut.event_field(31.0, -101.9)[0] is False                          # far from anywhere chosen
 
 
 def test_with_away_alerts_on_the_home_field_is_still_its_own(monkeypatch):
@@ -430,11 +454,13 @@ def test_with_away_alerts_on_the_home_field_is_still_its_own(monkeypatch):
     assert sent == ["landing", "takeoff"] and AIRPORTS == [None, None]
 
 
-def test_away_alerts_can_be_turned_off_again(monkeypatch):
-    _setup(monkeypatch, away=True)
-    assert client.post("/api/airport/config", json={"away_field_alerts": False}).status_code == 200
-    assert client.get("/api/airport/config").json()["away_field_alerts"] is False
-    assert main.tracker.user_trackers[UID].config["away_field_alerts"] is False
+def test_away_alerts_can_be_turned_off_and_airports_changed(monkeypatch):
+    _setup(monkeypatch, away=True, away_airports=["KGLE"])
+    assert client.post("/api/airport/config", json={"away_field_alerts": False, "away_airports": ["T31"]}).status_code == 200
+    cfg = client.get("/api/airport/config").json()
+    assert cfg["away_field_alerts"] is False and cfg["away_airports"] == ["T31"]
+    ut = main.tracker.user_trackers[UID]
+    assert ut.config["away_field_alerts"] is False and ut.config["away_airports"] == {"T31"}
 
 
 def test_an_airport_is_found_by_position():

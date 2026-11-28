@@ -8,12 +8,15 @@ the airports in the 3 x 3 degrees around the position.
 """
 import json
 import os
+import re
 from math import asin, cos, radians, sin, sqrt
 from typing import Optional
 
 AT_AIRPORT_NM = 3.0
+MAX_CHOSEN = 20
 
 _grid = None
+_known = set()
 
 
 def _load():
@@ -24,6 +27,7 @@ def _load():
             with open(os.path.join(os.path.dirname(__file__), "data", "airports.json"), encoding="utf-8") as f:
                 for ident, lat, lon in json.load(f):
                     grid.setdefault((int(lat // 1), int(lon // 1)), []).append((ident, lat, lon))
+                    _known.add(str(ident).upper())
         except Exception:
             grid = {}
         _grid = grid
@@ -34,6 +38,22 @@ def _nm(lat1, lon1, lat2, lon2) -> float:
     lat1, lon1, lat2, lon2 = map(radians, (lat1, lon1, lat2, lon2))
     a = sin((lat2 - lat1) / 2) ** 2 + cos(lat1) * cos(lat2) * sin((lon2 - lon1) / 2) ** 2
     return 3440.065 * 2 * asin(sqrt(a))
+
+
+def is_known(ident) -> bool:
+    _load()
+    return str(ident or "").strip().upper() in _known
+
+
+def clean_idents(value) -> list:
+    """An account's chosen airports: upper-case idents, no repeats, at most
+    MAX_CHOSEN."""
+    out = []
+    for x in value if isinstance(value, list) else []:
+        s = str(x).strip().upper()
+        if re.fullmatch(r"[A-Z0-9]{2,8}", s) and s not in out:
+            out.append(s)
+    return out[:MAX_CHOSEN]
 
 
 def nearest_airport(lat, lon, within_nm: float = AT_AIRPORT_NM) -> Optional[str]:

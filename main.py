@@ -59,6 +59,7 @@ from schemas import (
     TeamInviteCreate, TeamActivateInviteRequest, TeamRoleCreate, TeamRoleUpdate, AssignMemberRoleRequest
 )
 from tracker import CloudAircraftTracker
+from airports import clean_idents
 from alert_rules import (
     PLAN_CHANNELS, send_channels_for_tier, routed_integrations, clean_routing, prune_routing,
     clean_headings, reconcile_headings, clean_gs_stats,
@@ -2064,6 +2065,7 @@ async def get_airport_config(
         "approach_runway_headings": read_optional_column(db, config, "approach_runway_headings"),
         # Landing/takeoff alerts at other airports too.
         "away_field_alerts": bool(read_optional_column(db, config, "away_field_alerts")),
+        "away_airports": clean_idents(read_optional_column(db, config, "away_airports")),
         "id": str(config.id),
         "airport_code": config.airport_code,
         "airport_name": config.airport_name,
@@ -2128,8 +2130,11 @@ async def save_airport_config(
     # already made to `config` below.
     _current_headings = read_optional_column(db, config, "approach_runway_headings")
     _current_away = read_optional_column(db, config, "away_field_alerts")
+    _current_away_airports = clean_idents(read_optional_column(db, config, "away_airports"))
 
     if config:
+        if "away_airports" in config_data and clean_idents(config_data["away_airports"]) != _current_away_airports:
+            config.away_airports = clean_idents(config_data["away_airports"])
         if "away_field_alerts" in config_data and bool(config_data["away_field_alerts"]) != bool(_current_away):
             config.away_field_alerts = bool(config_data["away_field_alerts"])
         config.airport_code = config_data.get("airport_code", config.airport_code)
@@ -2187,6 +2192,8 @@ async def save_airport_config(
             config.approach_runway_headings = _new_headings
         if config_data.get("away_field_alerts"):
             config.away_field_alerts = True
+        if clean_idents(config_data.get("away_airports")):
+            config.away_airports = clean_idents(config_data.get("away_airports"))
 
     db.commit()
     db.refresh(config)
@@ -3786,6 +3793,7 @@ async def startup_event():
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS gs_feed JSON",
             "ALTER TABLE airport_configs ADD COLUMN IF NOT EXISTS approach_runway_headings JSON",
             "ALTER TABLE airport_configs ADD COLUMN IF NOT EXISTS away_field_alerts BOOLEAN DEFAULT FALSE",
+            "ALTER TABLE airport_configs ADD COLUMN IF NOT EXISTS away_airports JSON",
             # New tables for teams v2
             """CREATE TABLE IF NOT EXISTS aircraft_claims (
                 id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
