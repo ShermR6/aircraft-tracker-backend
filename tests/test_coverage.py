@@ -351,13 +351,31 @@ def test_adsb_lol_backs_up_an_aircraft_flyitaly_lost_near_the_field(monkeypatch)
     assert asked == [[t.ICAO]] and lookup[t.ICAO]["_src"] == "adsb.lol"
 
 
-def test_a_parked_or_far_aircraft_is_not_worth_a_backup_request(monkeypatch):
+def test_a_parked_or_long_gone_aircraft_is_not_worth_a_backup_request(monkeypatch):
+    from datetime import datetime as _dt, timedelta as _td
     trk, asked = _network(monkeypatch, {})
     _state(trk, on_ground=True)
     asyncio.run(trk.fetch_network([t.ICAO]))
-    _state(trk, last_distance=40.0)
+    _state(trk, last_distance=150.0, last_update=_dt.now() - _td(hours=3))
     asyncio.run(trk.fetch_network([t.ICAO]))
     assert asked == []
+
+
+def test_a_cross_country_flyitaly_lost_is_backed_up_every_five_minutes(monkeypatch):
+    """N96299 on 28 Nov: FlyItalyADSB lost it near Melissa, 27 nm out, and
+    adsb.lol was never asked because it was not near the field."""
+    import time as _time
+    trk, asked = _network(monkeypatch, {})
+    _state(trk, last_distance=27.0)
+    lookup, _ = asyncio.run(trk.fetch_network([t.ICAO]))
+    assert asked == [[t.ICAO]] and lookup[t.ICAO]["_src"] == "adsb.lol"
+    trk._adsb_sent = [_time.monotonic() - 120]           # asked 2 minutes ago
+    asyncio.run(trk.fetch_network([t.ICAO]))
+    assert len(asked) == 1, "not again within 5 minutes"
+    trk._adsb_sent = [_time.monotonic() - 120] * (tracker_mod.ADSB_DAILY_BUDGET - tracker_mod.BACKUP_NEAR_RESERVE)
+    trk._adsb_sent[-1] -= 600
+    asyncio.run(trk.fetch_network([t.ICAO]))
+    assert len(asked) == 1, "the reserve is kept for aircraft near the field"
 
 
 def test_when_flyitaly_fails_adsb_lol_is_asked_once_a_minute(monkeypatch):

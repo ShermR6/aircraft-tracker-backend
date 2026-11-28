@@ -116,11 +116,19 @@ ADSB_FRESH_SECONDS = 20
 # most this many times in any 24 hours and once a minute.
 ADSB_DAILY_BUDGET = 450
 ADSB_BACKUP_EVERY_SECONDS = 60
-# An aircraft is worth a backup request while it was heard airborne within
-# this distance of its field this recently, and FlyItalyADSB has nothing
-# newer than ADSB_FRESH_SECONDS for it.
+# An aircraft is worth a backup request when FlyItalyADSB has nothing newer
+# than ADSB_FRESH_SECONDS for it and it was last heard airborne:
+# - near its field (within BACKUP_NEAR_NM, in the last BACKUP_RECENT_SECONDS):
+#   an approach or landing alert depends on it, asked once a minute;
+# - anywhere, in the last BACKUP_AWAY_SECONDS: a cross-country FlyItalyADSB
+#   cannot hear (N96299 on 28 Nov, lost near Melissa while Flightradar24 had
+#   it to Broken Bow), asked every BACKUP_AWAY_EVERY_SECONDS, and only while
+#   BACKUP_NEAR_RESERVE requests of the day are left for the near ones.
 BACKUP_NEAR_NM = 15
 BACKUP_RECENT_SECONDS = 10 * 60
+BACKUP_AWAY_SECONDS = 2 * 60 * 60
+BACKUP_AWAY_EVERY_SECONDS = 5 * 60
+BACKUP_NEAR_RESERVE = 120
 # How each adsb.lol request is tried: see fetch_adsb.
 ADSB_TRY_SECONDS = 9
 ADSB_BUDGET_SECONDS = 24
@@ -929,43 +937,54 @@ class CloudAircraftTracker:
 
         FlyItalyADSB is asked every cycle. adsb.lol, which allows us 500
         requests a day, is the backup: asked for every aircraft when
-        FlyItalyADSB fails, and otherwise only for aircraft that were just
-        airborne near their field and that FlyItalyADSB has lost (the ones a
-        landing or an approach alert depends on). Without a FlyItalyADSB key,
-        adsb.lol is the only source and is asked every cycle as before."""
+        FlyItalyADSB fails, and otherwise for the airborne aircraft
+        FlyItalyADSB has lost (see _needs_backup): once a minute when one of
+        them is near its field, every 5 minutes for the rest. Without a
+        FlyItalyADSB key, adsb.lol is the only source and is asked every
+        cycle as before."""
         if not FLYITALY_API_KEY:
             return await self.fetch_adsb(icaos)
         fia, fia_ok = await self.fetch_flyitaly(icaos)
         if not fia_ok:
-            want = list(icaos)
+            want, urgent = list(icaos), True
         else:
-            want = [i for i in icaos if self._needs_backup(i, fia.get(i))]
+            kinds = {i: self._needs_backup(i, fia.get(i)) for i in icaos}
+            want = [i for i, k in kinds.items() if k]
+            urgent = any(k == "near" for k in kinds.values())
         adsb, adsb_ok = {}, False
-        if want and self._adsb_backup_allowed():
+        if want and self._adsb_backup_allowed(urgent):
             adsb, adsb_ok = await self.fetch_adsb(want)
         return _merge_sources(adsb, fia), adsb_ok or fia_ok
 
-    def _needs_backup(self, icao24: str, fia_ac: Optional[dict]) -> bool:
-        """FlyItalyADSB has no fresh position for an aircraft that some
-        account heard airborne near its field in the last few minutes."""
+    def _needs_backup(self, icao24: str, fia_ac: Optional[dict]) -> Optional[str]:
+        """Whether adsb.lol should be asked for an aircraft FlyItalyADSB has
+        no fresh position for: "near" (heard airborne near its field in the
+        last few minutes), "away" (heard airborne anywhere in the last two
+        hours), or None (parked, landed, or not heard for a long time)."""
         seen = (fia_ac or {}).get('seen_pos')
         if isinstance(seen, (int, float)) and seen <= ADSB_FRESH_SECONDS:
-            return False
+            return None
         now = datetime.now()
+        kind = None
         for t in list(self.user_trackers.values()):
             st = t.aircraft_state.get(icao24)
             if not st or st.get('on_ground') or st.get('landed'):
                 continue
             last = st.get('last_update')
-            if not isinstance(last, datetime) or (now - last).total_seconds() > BACKUP_RECENT_SECONDS:
+            if not isinstance(last, datetime):
                 continue
-            if (st.get('last_distance') if st.get('last_distance') is not None else 999) <= BACKUP_NEAR_NM:
-                return True
-        return False
+            quiet = (now - last).total_seconds()
+            near = (st.get('last_distance') if st.get('last_distance') is not None else 999) <= BACKUP_NEAR_NM
+            if near and quiet <= BACKUP_RECENT_SECONDS:
+                return "near"
+            if quiet <= BACKUP_AWAY_SECONDS:
+                kind = "away"
+        return kind
 
-    def _adsb_backup_allowed(self) -> bool:
-        """Within adsb.lol's daily budget and at most once a minute. Counts
-        the request it allows."""
+    def _adsb_backup_allowed(self, urgent: bool = True) -> bool:
+        """Within adsb.lol's daily budget: an urgent request at most once a
+        minute, any other every 5 minutes and only while the reserve for
+        urgent ones is left. Counts the request it allows."""
         import time as _time
         now = _time.monotonic()
         sent = getattr(self, "_adsb_sent", None)
@@ -973,7 +992,9 @@ class CloudAircraftTracker:
             sent = self._adsb_sent = []
         while sent and now - sent[0] > 86400:
             sent.pop(0)
-        if len(sent) >= ADSB_DAILY_BUDGET or (sent and now - sent[-1] < ADSB_BACKUP_EVERY_SECONDS):
+        cap = ADSB_DAILY_BUDGET if urgent else ADSB_DAILY_BUDGET - BACKUP_NEAR_RESERVE
+        every = ADSB_BACKUP_EVERY_SECONDS if urgent else BACKUP_AWAY_EVERY_SECONDS
+        if len(sent) >= cap or (sent and now - sent[-1] < every):
             return False
         sent.append(now)
         return True
