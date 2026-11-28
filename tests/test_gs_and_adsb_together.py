@@ -179,9 +179,38 @@ def test_a_ring_re_arms_once_the_aircraft_is_well_outside_it(monkeypatch):
     assert sent == ["15nm", "10nm", "5nm", "2nm"]
     sent.clear()
     minutes_pass()
-    for nm in (6, 17, 9, 4, 1.5):       # local flight out to 17 nm and back
+    minutes_pass(15)                     # a local flight out to 17 nm and back takes a while
+    for nm in (6, 17, 9, 4, 1.5):
         adsb_at(nm); cycle()
     assert sent == ["10nm", "5nm", "2nm"]   # 15 nm re-arms only beyond 24 (1.6 x 15)
+
+
+def test_an_extended_downwind_past_a_ring_does_not_repeat_it(monkeypatch):
+    """N80896 on 28 Nov: crossed 5 nm at 11:46, sent out to ~8.6 nm for
+    traffic, and "crossed 5 nm" again at 11:57."""
+    sent = _setup(monkeypatch, rings=(10, 5, 2))
+    for nm in (12, 9, 4.5):
+        adsb_at(nm, alt=1800, gs=95); cycle()
+    assert sent == ["10nm", "5nm"]
+    minutes_pass(5)
+    for nm in (6, 8.6):
+        adsb_at(nm, alt=1800, gs=95, track=0); cycle()      # extended downwind, outbound
+    minutes_pass(6)
+    for nm in (7, 4.5, 1.5):
+        adsb_at(nm, alt=1500, gs=85); cycle()               # back in for the runway
+    assert sent == ["10nm", "5nm", "2nm"]
+
+
+def test_a_ring_passed_long_ago_can_fire_again(monkeypatch):
+    """The wait is a time window, so a missed takeoff never blocks the next
+    arrival for good."""
+    sent = _setup(monkeypatch, rings=(10, 5, 2))
+    for nm in (12, 9, 4.5):
+        adsb_at(nm); cycle()
+    minutes_pass(25)
+    for nm in (8.6, 4.5):
+        adsb_at(nm); cycle()
+    assert sent == ["10nm", "5nm", "5nm"]
 
 
 def test_pattern_work_does_not_repeat_the_2_nm_alert(monkeypatch):

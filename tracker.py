@@ -67,6 +67,11 @@ REARM_OUTSIDE_FACTOR = 1.6
 # crossed on base and final turns, which point elsewhere.
 INBOUND_CHECK_FROM_NM = 5.0
 INBOUND_TRACK_DEG = 75.0
+# A ring that fired is not armed again within this many minutes unless the
+# aircraft has left all the rings (beyond rearm_at of the largest) or taken
+# off. N80896 on 28 Nov: crossed 5 nm at 11:46, was sent out to ~8.6 nm on
+# an extended downwind and "crossed 5 nm" again at 11:57.
+RING_REPEAT_MINUTES = 20
 
 
 def rearm_at(ring_nm: float) -> float:
@@ -567,12 +572,19 @@ class UserTracker:
             # Only re-arming them all beyond the largest ring missed every
             # alert on the next arrival after a local flight that stayed
             # inside it (out to 12 nm and back, with a 15 nm ring).
+            # A ring that fired in the last RING_REPEAT_MINUTES waits until
+            # the aircraft has left every ring: an extended downwind or a
+            # vector out and back is the same arrival.
+            reset_distance = rearm_at(max(alert_distances)) if alert_distances else 12.0
             for d in alert_distances:
                 if distance_nm > rearm_at(d):
+                    fired_at = self.last_notifications.get(f"{aircraft_id}_distance_{d}")
+                    if (fired_at is not None and distance_nm <= reset_distance
+                            and datetime.now() - fired_at < timedelta(minutes=RING_REPEAT_MINUTES)):
+                        continue
                     self.distance_alerts_sent[aircraft_id].discard(dist_key(d))
                     pending.discard(dist_key(d))
 
-            reset_distance = rearm_at(max(alert_distances)) if alert_distances else 12.0
             if distance_nm > reset_distance:
                 if aircraft_id in self.aircraft_state:
                     self.aircraft_state[aircraft_id]['max_distance'] = distance_nm
@@ -598,6 +610,10 @@ class UserTracker:
                 if distance_nm <= d + 0.9:
                     sent.add(f"{int(d) if d == int(d) else d}nm")
                     self.pending_alerts.get(aircraft_id, set()).discard(f"{int(d) if d == int(d) else d}nm")
+            # A new flight: rings that fired on the way in no longer wait out
+            # RING_REPEAT_MINUTES, only the usual distance.
+            for k in [k for k in self.last_notifications if k.startswith(f"{aircraft_id}_distance_")]:
+                del self.last_notifications[k]
             if self.should_notify('takeoff', aircraft_id):
                 notifications.append({
                     'type': 'takeoff',
