@@ -60,8 +60,11 @@ class _Session:
 ADSB = {"fail": False, "ac": []}
 
 
-def _setup(monkeypatch, rings=(15, 10, 5, 2), corridor=None):
-    payload = dict(api.AIRPORT, alert_distances_nm=list(rings))
+AIRPORTS = []
+
+
+def _setup(monkeypatch, rings=(15, 10, 5, 2), corridor=None, away=False):
+    payload = dict(api.AIRPORT, alert_distances_nm=list(rings), away_field_alerts=away)
     if corridor is not None:
         payload.update(approach_corridor_enabled=True, approach_runway_heading=corridor, approach_runway_headings=[corridor])
     assert client.post("/api/airport/config", json=payload).status_code == 200
@@ -75,9 +78,11 @@ def _setup(monkeypatch, rings=(15, 10, 5, 2), corridor=None):
     monkeypatch.setattr(tracker_mod.aiohttp, "ClientSession", _Session)
 
     sent = []
+    AIRPORTS.clear()
 
     async def fake_send(user_id, notifications):
         sent.extend(n["type"] for n in notifications)
+        AIRPORTS.extend(n.get("airport") for n in notifications)
         # Log like the real sender does, so repeat checks can see it.
         for n in notifications:
             db.add(api.NotificationLog(user_id=USER_ID, aircraft_tail=n["tail"], alert_type=n["type"],
@@ -388,6 +393,55 @@ def test_crossing_a_ring_sideways_waits_until_it_turns_in(monkeypatch):
     assert sent == []
     adsb_at(10.2, track=200); cycle()                     # turned toward the field
     assert sent == ["10nm"]
+
+
+# ── landings and takeoffs at other airports ─────────────────────────────────
+
+KGLE_NM = 27.0          # KGLE (Gainesville) is 27 nm north of the test field
+
+
+def away_laps(n=2):
+    adsb_at(KGLE_NM + 1.5, alt=1500, gs=80); cycle()
+    for _ in range(n):
+        adsb_at(KGLE_NM, alt="ground", gs=45); cycle()
+        adsb_at(KGLE_NM + 0.4, alt=1300, gs=75); cycle()
+        later(4)
+
+
+def test_pattern_work_at_another_airport_sends_nothing_by_default(monkeypatch):
+    """N20381 on 28 Nov: five "took off from KDTO" for laps at KGLE."""
+    sent = _setup(monkeypatch, rings=(10, 2))
+    away_laps()
+    assert sent == []
+
+
+def test_with_away_alerts_on_laps_elsewhere_are_named_after_that_airport(monkeypatch):
+    sent = _setup(monkeypatch, rings=(10, 2), away=True)
+    assert client.get("/api/airport/config").json()["away_field_alerts"] is True
+    away_laps()
+    assert sent == ["landing", "takeoff", "landing", "takeoff"]
+    assert set(AIRPORTS) == {"KGLE"}
+
+
+def test_with_away_alerts_on_the_home_field_is_still_its_own(monkeypatch):
+    sent = _setup(monkeypatch, rings=(10, 2), away=True)
+    adsb_at(1.5, alt=1500, gs=75); cycle()
+    lap(receiver_too=False)
+    assert sent == ["landing", "takeoff"] and AIRPORTS == [None, None]
+
+
+def test_away_alerts_can_be_turned_off_again(monkeypatch):
+    _setup(monkeypatch, away=True)
+    assert client.post("/api/airport/config", json={"away_field_alerts": False}).status_code == 200
+    assert client.get("/api/airport/config").json()["away_field_alerts"] is False
+    assert main.tracker.user_trackers[UID].config["away_field_alerts"] is False
+
+
+def test_an_airport_is_found_by_position():
+    import airports
+    assert airports.nearest_airport(33.6514, -97.197) == "KGLE"
+    assert airports.nearest_airport(33.2018, -97.198) == "KDTO"
+    assert airports.nearest_airport(0.0, -140.0) is None          # mid-Pacific
 
 
 # ── the live map: the newer of the receiver's last fix and the network ───────

@@ -2062,6 +2062,8 @@ async def get_airport_config(
         # Several accepted runway headings (web app); None when only the single
         # approach_runway_heading below is in use.
         "approach_runway_headings": read_optional_column(db, config, "approach_runway_headings"),
+        # Landing/takeoff alerts at other airports too.
+        "away_field_alerts": bool(read_optional_column(db, config, "away_field_alerts")),
         "id": str(config.id),
         "airport_code": config.airport_code,
         "airport_name": config.airport_name,
@@ -2125,8 +2127,11 @@ async def save_airport_config(
     # read rolls the session back, which would silently discard every change
     # already made to `config` below.
     _current_headings = read_optional_column(db, config, "approach_runway_headings")
+    _current_away = read_optional_column(db, config, "away_field_alerts")
 
     if config:
+        if "away_field_alerts" in config_data and bool(config_data["away_field_alerts"]) != bool(_current_away):
+            config.away_field_alerts = bool(config_data["away_field_alerts"])
         config.airport_code = config_data.get("airport_code", config.airport_code)
         config.latitude = str(config_data.get("latitude", config.latitude))
         config.longitude = str(config_data.get("longitude", config.longitude))
@@ -2180,6 +2185,8 @@ async def save_airport_config(
         _new_headings = clean_headings(config_data.get("approach_runway_headings"))
         if _new_headings:
             config.approach_runway_headings = _new_headings
+        if config_data.get("away_field_alerts"):
+            config.away_field_alerts = True
 
     db.commit()
     db.refresh(config)
@@ -3778,6 +3785,7 @@ async def startup_event():
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS gs_stats JSON",
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS gs_feed JSON",
             "ALTER TABLE airport_configs ADD COLUMN IF NOT EXISTS approach_runway_headings JSON",
+            "ALTER TABLE airport_configs ADD COLUMN IF NOT EXISTS away_field_alerts BOOLEAN DEFAULT FALSE",
             # New tables for teams v2
             """CREATE TABLE IF NOT EXISTS aircraft_claims (
                 id UUID PRIMARY KEY DEFAULT gen_random_uuid(),

@@ -220,6 +220,9 @@ class AirportConfig(Base):
     # Several accepted runway headings (web app). When set, it replaces the
     # single heading above. Deferred for the same reason as User.routing.
     approach_runway_headings = deferred(Column(JSON, nullable=True))
+    # Landing and takeoff alerts at other airports too, named after them
+    # (web app, Alerts page). Off: only within 15 nm of this field.
+    away_field_alerts = deferred(Column(Boolean, nullable=True))
 
     # Quiet hours
     quiet_hours_enabled = Column(Boolean, default=True)
