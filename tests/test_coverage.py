@@ -345,14 +345,32 @@ def _ago(seconds):
 AIRBORNE = {t.ICAO: {"hex": t.ICAO, "seen_pos": 2, "alt_baro": 2500}}
 
 
-def test_nothing_flying_costs_no_adsb_lol_requests(monkeypatch):
+def test_nothing_flying_costs_only_the_lookout(monkeypatch):
+    """adsb.lol is the second lookout: asked now and then while nothing flies,
+    so a plane FlyItalyADSB misses is still noticed."""
     from datetime import datetime as _dt, timedelta as _td
     trk, asked = _network(monkeypatch, {})
     _state(trk, on_ground=True)
     asyncio.run(trk.fetch_network([t.ICAO]))
+    assert len(asked) == 1                                    # nothing asked yet: look now
     _state(trk, last_distance=150.0, last_update=_dt.now() - _td(hours=3))
     asyncio.run(trk.fetch_network([t.ICAO]))
+    assert len(asked) == 1                                    # not again so soon
+    trk._adsb_sent = [_ago(tracker_mod.ADSB_LOOKOUT_SECONDS + 5)]
+    asyncio.run(trk.fetch_network([t.ICAO]))
+    assert len(asked) == 2                                    # its next look
+
+
+def test_with_the_key_the_lookout_is_every_5_minutes(monkeypatch):
+    trk, asked = _network(monkeypatch, {})
+    monkeypatch.setattr(tracker_mod, "ADSBLOL_API_KEY", "sk-lol-test")
+    _state(trk, on_ground=True)
+    trk._adsb_sent = [_ago(tracker_mod.ADSB_LOOKOUT_SECONDS_KEYED - 30)]
+    asyncio.run(trk.fetch_network([t.ICAO]))
     assert asked == []
+    trk._adsb_sent = [_ago(tracker_mod.ADSB_LOOKOUT_SECONDS_KEYED + 5)]
+    asyncio.run(trk.fetch_network([t.ICAO]))
+    assert len(asked) == 1
 
 
 def test_while_something_flies_adsb_lol_is_asked_on_its_turn(monkeypatch):

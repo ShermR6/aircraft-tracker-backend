@@ -145,6 +145,12 @@ ADSB_SPARE = 15
 # something flies, so quiet hours leave more for busy ones.
 ADSBLOL_API_KEY = os.getenv("ADSBLOL_API_KEY", "").strip()
 ADSB_KEY_DAILY_BUDGET = 2300
+# adsb.lol is a lookout too: while nothing seems to fly it is still asked this
+# often, so a plane FlyItalyADSB misses (thinner around DFW) and no receiver
+# hears is noticed, and its 30 s turns start (with the key: at most 288 a day;
+# without it, every 15 min so the 500 a day lasts).
+ADSB_LOOKOUT_SECONDS_KEYED = 5 * 60
+ADSB_LOOKOUT_SECONDS = 15 * 60
 ADSB_URGENT_SECONDS = 60
 ADSB_MIN_SECONDS = 30
 # Near its field: within BACKUP_NEAR_NM, heard in the last BACKUP_RECENT_SECONDS.
@@ -1052,9 +1058,14 @@ class CloudAircraftTracker:
         urgent = any(self._lost_near_field(i, known.get(i)) for i in icaos)
         flying = urgent or any(self._flying(i, known.get(i)) for i in icaos)
         # FlyItalyADSB down: nothing tells us what is flying, so adsb.lol
-        # keeps its turns even when nothing was.
+        # keeps its turns even when nothing was. And while nothing flies it
+        # is still the second lookout (ADSB_LOOKOUT_SECONDS*).
+        import time as _time
+        last = (getattr(self, "_adsb_sent", None) or [None])[-1]
+        lookout_s = ADSB_LOOKOUT_SECONDS_KEYED if ADSBLOL_API_KEY else ADSB_LOOKOUT_SECONDS
+        lookout = last is None or _time.monotonic() - last >= lookout_s
         adsb, adsb_ok = {}, False
-        if (flying or not fia_ok) and self._adsb_turn(urgent):
+        if (flying or not fia_ok or lookout) and self._adsb_turn(urgent):
             adsb, adsb_ok = await self.fetch_adsb(list(icaos))
         return _merge_sources(adsb, fia), adsb_ok or fia_ok
 
