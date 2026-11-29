@@ -136,6 +136,14 @@ ADSB_FRESH_SECONDS = 20
 # Until the first answer (after a restart) the pace is ADSB_DAILY_BUDGET a day.
 ADSB_DAILY_BUDGET = 480
 ADSB_SPARE = 15
+# With adsb.lol's feeder key (ADSBLOL_API_KEY, issued 29 Nov 2026, expires
+# 27 Feb 2027): 7,200 a day, but 18,000 a week and 72,000 a month, all on
+# fixed UTC windows. A day's use is held to ADSB_KEY_DAILY_BUDGET, spread to
+# the next 00:00 UTC, so a week (7 x 2,300 = 16,100) and a month
+# (31 x 2,300 = 71,300) stay inside theirs. Requests still go out only while
+# something flies, so quiet hours leave more for busy ones.
+ADSBLOL_API_KEY = os.getenv("ADSBLOL_API_KEY", "").strip()
+ADSB_KEY_DAILY_BUDGET = 2300
 ADSB_URGENT_SECONDS = 60
 ADSB_MIN_SECONDS = 30
 # Near its field: within BACKUP_NEAR_NM, heard in the last BACKUP_RECENT_SECONDS.
@@ -907,6 +915,7 @@ class CloudAircraftTracker:
         for anybody. HTTP 4xx is not retried (asking again will not help, and
         hammering after a 403 or 429 is how a host gets blocked)."""
         url = f"https://api.adsb.lol/v2/icao/{','.join(icaos)}"
+        key_header = {"x-api-key": ADSBLOL_API_KEY} if ADSBLOL_API_KEY else None
         clock = asyncio.get_running_loop().time
         # After a refusal, not asked again until its allowance resets.
         if clock() < getattr(self, "_adsb_next_ok", 0.0):
@@ -921,7 +930,7 @@ class CloudAircraftTracker:
                 attempts += 1
                 try:
                     timeout = aiohttp.ClientTimeout(total=min(ADSB_TRY_SECONDS, left), sock_connect=5)
-                    async with session.get(url, timeout=timeout) as response:
+                    async with session.get(url, timeout=timeout, headers=key_header) as response:
                         headers = getattr(response, "headers", None) or {}
                         self._note_adsb_allowance(headers)
                         if response.status == 429:
@@ -1078,7 +1087,23 @@ class CloudAircraftTracker:
             # Its count has reset since the last answer: a fresh allowance.
             self._adsb_left = left = None
             sent.clear()
-        if left is not None:
+        if ADSBLOL_API_KEY:
+            # Keyed: our own share of the day, to the next 00:00 UTC, and never
+            # faster than adsb.lol's own count (headers) allows either.
+            from datetime import timezone as _tz
+            utc = datetime.now(_tz.utc)
+            if getattr(self, "_adsb_key_day", None) != utc.date():
+                self._adsb_key_day, self._adsb_key_used = utc.date(), 0
+            spend = ADSB_KEY_DAILY_BUDGET - ADSB_SPARE - self._adsb_key_used
+            if spend <= 0:
+                return False
+            to_midnight = 86400 - (utc.hour * 3600 + utc.minute * 60 + utc.second)
+            pace = max(ADSB_MIN_SECONDS, to_midnight / spend)
+            if left is not None:
+                if left - ADSB_SPARE <= 0:
+                    return False
+                pace = max(pace, (reset_at - now) / (left - ADSB_SPARE))
+        elif left is not None:
             spend = left - ADSB_SPARE
             if spend <= 0:
                 return False
@@ -1091,6 +1116,8 @@ class CloudAircraftTracker:
         if sent and now - sent[-1] < wait:
             return False
         sent.append(now)
+        if ADSBLOL_API_KEY:
+            self._adsb_key_used += 1
         return True
 
     async def track_all_users(self):

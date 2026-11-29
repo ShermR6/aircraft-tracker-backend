@@ -152,7 +152,7 @@ class _Flaky(t._Session):
     def __init__(self, *a, **k):
         pass
 
-    def get(self, url, timeout=None):
+    def get(self, url, timeout=None, headers=None):
         RETRY["tries"] += 1
         RETRY["timeouts"].append(timeout.total if timeout else None)
         if RETRY["tries"] <= RETRY["bad"]:
@@ -208,7 +208,7 @@ class _Fia(t._Session):
     def __init__(self, *a, **k):
         FIA["headers"] = k.get("headers")
 
-    def get(self, url, timeout=None):
+    def get(self, url, timeout=None, headers=None):
         FIA["urls"].append(url)
         if FIA["status"] != 200:
             return t._Resp(FIA["status"], {})
@@ -285,7 +285,7 @@ class _Limited(t._Session):
     def __init__(self, *a, **k):
         pass
 
-    def get(self, url, timeout=None):
+    def get(self, url, timeout=None, headers=None):
         LIM["tries"] += 1
         r = t._Resp(LIM["status"], {"ac": []})
         r.headers = {"x-ratelimit-limit": "500, 500;w=86400", "x-ratelimit-reset": "3600"}
@@ -422,7 +422,7 @@ class _Allowance(t._Session):
     def __init__(self, *a, **k):
         pass
 
-    def get(self, url, timeout=None):
+    def get(self, url, timeout=None, headers=None):
         r = t._Resp(200, {"ac": []})
         r.headers = {"x-ratelimit-limit": "500, 500;w=86400", "x-ratelimit-remaining": "123", "x-ratelimit-reset": "3600"}
         return r
@@ -438,3 +438,52 @@ def test_each_answer_updates_what_is_left(monkeypatch):
         assert trk._adsb_left == 123
     finally:
         trk._adsb_left = None
+
+
+# ── adsb.lol feeder key ──────────────────────────────────────────────────────
+
+class _Keyed(t._Session):
+    def __init__(self, *a, **k):
+        pass
+
+    def get(self, url, timeout=None, headers=None):
+        KEYED["headers"] = headers
+        return t._Resp(200, {"ac": []})
+
+
+KEYED = {}
+
+
+def test_the_feeder_key_is_sent(monkeypatch):
+    _reset()
+    monkeypatch.setattr(tracker_mod.aiohttp, "ClientSession", _Keyed)
+    monkeypatch.setattr(tracker_mod, "ADSBLOL_API_KEY", "sk-lol-test")
+    trk = api.main.tracker
+    trk._adsb_next_ok, trk._adsb_left = 0.0, None
+    assert asyncio.run(trk.fetch_adsb(["abc123"]))[1] is True
+    assert KEYED["headers"] == {"x-api-key": "sk-lol-test"}
+    monkeypatch.setattr(tracker_mod, "ADSBLOL_API_KEY", "")
+    asyncio.run(trk.fetch_adsb(["abc123"]))
+    assert KEYED["headers"] is None
+
+
+def test_with_the_key_the_day_share_is_spread_and_kept(monkeypatch):
+    """18,000 a week and 72,000 a month: a day gets 2,300, at most every 30 s."""
+    from datetime import datetime as _dt, timezone as _tz
+    import time as _time
+    monkeypatch.setattr(tracker_mod, "ADSBLOL_API_KEY", "sk-lol-test")
+    trk = api.main.tracker
+    trk._adsb_left = None
+    trk._adsb_key_day = _dt.now(_tz.utc).date()
+    trk._adsb_key_used = 0
+    trk._adsb_sent = [_time.monotonic() - 10]
+    assert trk._adsb_turn() is False                 # 10 s ago: too soon
+    trk._adsb_sent = [_time.monotonic() - 40]
+    assert trk._adsb_turn() is True                  # a day's share allows ~every 38 s at most
+    assert trk._adsb_key_used == 1
+    trk._adsb_sent = [_time.monotonic() - 4000]
+    trk._adsb_key_used = tracker_mod.ADSB_KEY_DAILY_BUDGET - tracker_mod.ADSB_SPARE
+    assert trk._adsb_turn() is False                 # the day's share is spent
+    trk._adsb_key_day = None                         # a new UTC day: a fresh share
+    assert trk._adsb_turn() is True
+    assert trk._adsb_key_used == 1

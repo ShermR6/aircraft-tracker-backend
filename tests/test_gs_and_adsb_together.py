@@ -51,7 +51,7 @@ class _Session:
     async def __aexit__(self, *a):
         return False
 
-    def get(self, url, timeout=None):
+    def get(self, url, timeout=None, headers=None):
         if ADSB["fail"]:
             return _Resp(503, {})
         return _Resp(200, {"ac": ADSB["ac"]})
