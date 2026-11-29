@@ -25,7 +25,7 @@ GAP_MIN_SECONDS = 80
 # shut down, or left).
 GAP_GIVE_UP_SECONDS = 30 * 60
 KEEP_DAYS = 90
-FETCH_HISTORY = 2880 * 2          # two days of 30 s cycles
+FETCH_HISTORY = 8640 * 2 * 2      # two days of 10 s cycles, both sources
 
 # (owner, icao24) -> the newest position any source had.
 _last: Dict[Tuple[str, str], dict] = {}

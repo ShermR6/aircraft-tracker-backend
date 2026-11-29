@@ -103,10 +103,11 @@ REARM_AFTER_MINUTES = 30
 # so every lap still reports its landing and takeoff.
 REPEAT_WINDOW_MINUTES = 1
 # A landing is assumed for an aircraft lost from sight only when it was last
-# seen this close and this low, and has then been missing for this many polls.
+# seen this close and this low, and has then been missing this long (time, not
+# polls: the cycle is 10-30 s, see cycle_seconds).
 LOST_LANDING_NM = 2.0
 LOST_LANDING_AGL_FT = 800
-LOST_LANDING_POLLS = 3
+LOST_LANDING_SECONDS = 90
 # On the live map, an aircraft last heard this close and this low, and then
 # not heard for this long, is shown as on the ground with no position: it has
 # landed below coverage. Looser than the alert rule above, which has to be
@@ -168,6 +169,15 @@ ADSB_RETRY_PAUSE_SECONDS = 1
 # for non-commercial use only.
 FLYITALY_URL = "https://api.flyitalyadsb.com/v2/icao/"
 FLYITALY_API_KEY = os.getenv("FLYITALY_API_KEY", "").strip()
+# The tracking cycle: FlyItalyADSB (free plan: 300,000 requests a month, 30 a
+# minute, 50 aircraft a request) is asked every cycle, so the cycle is as short
+# as TRACK_MIN_CYCLE_SECONDS while that stays under FLYITALY_MONTHLY_TARGET
+# (the rest is left for trail and replay fetches): 10 s up to 50 aircraft,
+# 20 s up to 100, 30 s up to 150. Without FlyItalyADSB, adsb.lol is the only
+# source and the cycle stays at 30 s. (28 Nov 2026, from 30 s.)
+TRACK_MIN_CYCLE_SECONDS = 10
+TRACK_MAX_CYCLE_SECONDS_NO_FIA = 30
+FLYITALY_MONTHLY_TARGET = 270_000
 FLYITALY_BATCH = 50
 FLYITALY_TRY_SECONDS = 8
 
@@ -696,6 +706,7 @@ class UserTracker:
             'on_ground': on_ground,
             'last_update': datetime.now(),
             'consecutive_missing': 0,
+            'missing_since': None,
             'latitude': aircraft_data['latitude'],
             'longitude': aircraft_data['longitude'],
             'altitude_agl': altitude_agl_ft,
@@ -887,24 +898,43 @@ class CloudAircraftTracker:
 
         self.user_trackers[tracker_key] = UserTracker(tracker_key, config, aircraft_list)
 
+    def cycle_seconds(self) -> int:
+        """How often the tracker runs: as often as TRACK_MIN_CYCLE_SECONDS
+        while FlyItalyADSB's monthly allowance covers it for this many
+        aircraft, slower as aircraft are added."""
+        import math
+        if not FLYITALY_API_KEY:
+            return TRACK_MAX_CYCLE_SECONDS_NO_FIA
+        icaos = {i for t in list(self.user_trackers.values()) for i in t.aircraft_to_track}
+        batches = max(1, math.ceil(len(icaos) / FLYITALY_BATCH))
+        return max(TRACK_MIN_CYCLE_SECONDS, math.ceil(batches * 31 * 86400 / FLYITALY_MONTHLY_TARGET))
+
     async def tracking_loop(self):
-        """Main tracking loop - runs every 30 seconds"""
-        _tick = 0
+        """Main tracking loop: every cycle_seconds() (10 s with up to 50
+        aircraft). Saves run at most every 30 s and the escalation check every
+        60 s, whatever the cycle."""
+        import time as _time
+        last_save = last_escalation = 0.0
         while self.running:
+            started = _time.monotonic()
             try:
                 await self.track_all_users()
-                _save_flight_trails()
-                coverage.flush(SessionLocal)
+                if started - last_save >= 30:
+                    last_save = started
+                    _save_flight_trails()
+                    coverage.flush(SessionLocal)
                 heard.flush(SessionLocal)
-                _tick += 1
-                # Every 2 ticks (~60s): run escalation check + expected arrival auto-link
-                if _tick % 2 == 0:
+                if started - last_escalation >= 60:
+                    last_escalation = started
                     await self.run_escalation_check()
                     await self._auto_link_expected_arrivals()
-                await asyncio.sleep(30)
             except Exception as e:
                 print(f"Error in tracking loop: {type(e).__name__}: {e}")
-                await asyncio.sleep(30)
+            cycle = self.cycle_seconds()
+            if cycle != getattr(self, "_logged_cycle", None):
+                self._logged_cycle = cycle
+                print(f"Tracking every {cycle} s")
+            await asyncio.sleep(max(1.0, cycle - (_time.monotonic() - started)))
 
     async def fetch_adsb(self, icaos: List[str]):
         """adsb.lol's latest for these aircraft: ({icao24: aircraft}, ok).
@@ -1009,7 +1039,7 @@ class CloudAircraftTracker:
         """The network's positions, merged per aircraft by the fresher one.
         Returns (lookup, any source answered).
 
-        FlyItalyADSB is asked every cycle. adsb.lol, which allows us 500
+        FlyItalyADSB is asked every cycle (cycle_seconds). adsb.lol, which allows us 500
         requests a day, is asked for every aircraft whenever its turn comes
         (_adsb_turn): spread so the whole allowance is used while something
         is flying, and at once (at most a minute apart) for an aircraft near
@@ -1206,9 +1236,12 @@ class CloudAircraftTracker:
                         state = tracker.aircraft_state[icao24]
                         missing = state.get('consecutive_missing', 0) + 1
                         state['consecutive_missing'] = missing
+                        if missing == 1 or not state.get('missing_since'):
+                            state['missing_since'] = datetime.now()
+                        missing_s = (datetime.now() - state['missing_since']).total_seconds()
 
                         # Lost from sight on short final: last seen inside 2 nm and low,
-                        # then missing for 3 polls (~90 s), so it has landed below
+                        # then missing for LOST_LANDING_SECONDS, so it has landed below
                         # coverage. It used to be "inside 5 nm, any height, 2 polls",
                         # which called a landing whenever an aircraft 3-5 nm out at
                         # pattern height dropped out of coverage for a minute.
@@ -1216,7 +1249,7 @@ class CloudAircraftTracker:
                                 and (state.get('altitude_agl') if state.get('altitude_agl') is not None else 9999) <= LOST_LANDING_AGL_FT
                                 and not state.get('on_ground', False)
                                 and not state.get('landed', False)
-                                and missing >= LOST_LANDING_POLLS):
+                                and missing_s >= LOST_LANDING_SECONDS):
                             # Check NotificationLog to avoid double-firing if GS already sent
                             from models import NotificationLog
                             _db = SessionLocal()

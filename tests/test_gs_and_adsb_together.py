@@ -350,10 +350,32 @@ def test_lost_from_sight_on_short_final_is_a_landing(monkeypatch):
     for nm in (12, 4, 1.2):
         adsb_at(nm, alt=1000 if nm < 2 else 2000, gs=75); cycle()   # 358 ft above the field at 1.2 nm
     adsb_gone()
-    cycle(); cycle()
-    assert "landing" not in sent       # two polls is not enough
+    cycle(); cycle(); cycle()
+    assert "landing" not in sent       # three quick polls is not enough: it is time, not polls
+    state = main.tracker.user_trackers[UID].aircraft_state[ICAO]
+    state["missing_since"] -= timedelta(seconds=60)
     cycle()
-    assert sent.count("landing") == 1
+    assert "landing" not in sent       # missing about 60 s
+    state["missing_since"] -= timedelta(seconds=35)
+    cycle()
+    assert sent.count("landing") == 1  # missing 95 s: landed below coverage
+
+
+def test_the_cycle_is_10_s_and_slows_as_aircraft_are_added(monkeypatch):
+    import tracker as tm
+    monkeypatch.setattr(tm, "FLYITALY_API_KEY", "k")
+    trk = main.tracker
+    saved = dict(trk.user_trackers)
+    class _T:
+        def __init__(self, n): self.aircraft_to_track = {f"a{i:05x}": "N" for i in range(n)}
+    try:
+        for n, want in [(1, 10), (50, 10), (51, 20), (100, 20), (101, 30), (150, 30)]:
+            trk.user_trackers = {"x": _T(n)}
+            assert trk.cycle_seconds() == want, n
+        monkeypatch.setattr(tm, "FLYITALY_API_KEY", "")
+        assert trk.cycle_seconds() == 30
+    finally:
+        trk.user_trackers = saved
 
 
 # ── no alerts for departures or for working an area near a ring ─────────────
@@ -551,7 +573,9 @@ def test_live_map_agrees_with_a_landing_the_alert_rule_called(monkeypatch):
     for nm in (12, 4, 1.2):
         adsb_at(nm, alt=1000 if nm < 2 else 2000, gs=75); cycle()
     adsb_gone()
-    cycle(); cycle(); cycle()
+    cycle()
+    main.tracker.user_trackers[UID].aircraft_state[ICAO]["missing_since"] -= timedelta(seconds=95)
+    cycle()
     assert sent.count("landing") == 1
     _unheard_for(90)
     row = _live()
