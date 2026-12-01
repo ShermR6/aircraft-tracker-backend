@@ -150,9 +150,11 @@ ADSB_KEY_DAILY_BUDGET = 6800
 ADSB_KEY_MIN_SECONDS = 15
 # adsb.lol is a lookout too: while nothing seems to fly it is still asked this
 # often, so a plane FlyItalyADSB misses (thinner around DFW) and no receiver
-# hears is noticed, and its quick turns start (with the key: at most 288 a day;
-# without it, every 15 min so the 500 a day lasts).
-ADSB_LOOKOUT_SECONDS_KEYED = 5 * 60
+# hears is noticed, and its quick turns start. With the key that is every
+# ADSB_KEY_MIN_SECONDS, flying or not (since 30 Nov 2026, was 5 min: a
+# takeoff FlyItalyADSB missed could go unseen for up to 5 min); 15 s around
+# the clock is 5,760 a day. Without it, every 15 min so the 500 a day lasts.
+ADSB_LOOKOUT_SECONDS_KEYED = ADSB_KEY_MIN_SECONDS
 ADSB_LOOKOUT_SECONDS = 15 * 60
 ADSB_URGENT_SECONDS = 60
 ADSB_MIN_SECONDS = 30

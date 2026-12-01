@@ -361,14 +361,18 @@ def test_nothing_flying_costs_only_the_lookout(monkeypatch):
     assert len(asked) == 2                                    # its next look
 
 
-def test_with_the_key_the_lookout_is_every_5_minutes(monkeypatch):
+def test_with_the_key_the_lookout_is_every_15_seconds(monkeypatch):
+    """Nothing flying: with the key adsb.lol still looks every 15 s, so a
+    takeoff FlyItalyADSB misses is seen within 15 s."""
     trk, asked = _network(monkeypatch, {})
     monkeypatch.setattr(tracker_mod, "ADSBLOL_API_KEY", "sk-lol-test")
+    trk._adsb_key_used = 0
     _state(trk, on_ground=True)
-    trk._adsb_sent = [_ago(tracker_mod.ADSB_LOOKOUT_SECONDS_KEYED - 30)]
+    assert tracker_mod.ADSB_LOOKOUT_SECONDS_KEYED == 15
+    trk._adsb_sent = [_ago(10)]
     asyncio.run(trk.fetch_network([t.ICAO]))
     assert asked == []
-    trk._adsb_sent = [_ago(tracker_mod.ADSB_LOOKOUT_SECONDS_KEYED + 5)]
+    trk._adsb_sent = [_ago(16)]
     asyncio.run(trk.fetch_network([t.ICAO]))
     assert len(asked) == 1
 
