@@ -138,16 +138,19 @@ ADSB_FRESH_SECONDS = 20
 ADSB_DAILY_BUDGET = 480
 ADSB_SPARE = 15
 # With adsb.lol's feeder key (ADSBLOL_API_KEY, issued 29 Nov 2026, expires
-# 27 Feb 2027): 7,200 a day, but 18,000 a week and 72,000 a month, all on
-# fixed UTC windows. A day's use is held to ADSB_KEY_DAILY_BUDGET, spread to
-# the next 00:00 UTC, so a week (7 x 2,300 = 16,100) and a month
-# (31 x 2,300 = 71,300) stay inside theirs. Requests still go out only while
-# something flies, so quiet hours leave more for busy ones.
+# 27 Feb 2027): 7,200 a day and 1,000 an hour, on fixed UTC windows. (The
+# week and month limits, 18,000 and 72,000, left the key's portal on 30 Nov
+# 2026; the budget was 2,300 a day for them until then.) A day's use is held
+# to ADSB_KEY_DAILY_BUDGET, spread to the next 00:00 UTC, and requests are
+# at least ADSB_KEY_MIN_SECONDS apart: 15 s around the clock is 5,760 a day.
+# Requests still go out only while something flies, so quiet hours leave more
+# for busy ones.
 ADSBLOL_API_KEY = os.getenv("ADSBLOL_API_KEY", "").strip()
-ADSB_KEY_DAILY_BUDGET = 2300
+ADSB_KEY_DAILY_BUDGET = 6800
+ADSB_KEY_MIN_SECONDS = 15
 # adsb.lol is a lookout too: while nothing seems to fly it is still asked this
 # often, so a plane FlyItalyADSB misses (thinner around DFW) and no receiver
-# hears is noticed, and its 30 s turns start (with the key: at most 288 a day;
+# hears is noticed, and its quick turns start (with the key: at most 288 a day;
 # without it, every 15 min so the 500 a day lasts).
 ADSB_LOOKOUT_SECONDS_KEYED = 5 * 60
 ADSB_LOOKOUT_SECONDS = 15 * 60
@@ -1139,7 +1142,7 @@ class CloudAircraftTracker:
             if spend <= 0:
                 return False
             to_midnight = 86400 - (utc.hour * 3600 + utc.minute * 60 + utc.second)
-            pace = max(ADSB_MIN_SECONDS, to_midnight / spend)
+            pace = max(ADSB_KEY_MIN_SECONDS, to_midnight / spend)
             if left is not None:
                 if left - ADSB_SPARE <= 0:
                     return False

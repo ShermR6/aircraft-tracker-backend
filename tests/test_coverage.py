@@ -486,7 +486,7 @@ def test_the_feeder_key_is_sent(monkeypatch):
 
 
 def test_with_the_key_the_day_share_is_spread_and_kept(monkeypatch):
-    """18,000 a week and 72,000 a month: a day gets 2,300, at most every 30 s."""
+    """A day gets ADSB_KEY_DAILY_BUDGET (under 7,200), at most every 15 s."""
     from datetime import datetime as _dt, timezone as _tz
     import time as _time
     monkeypatch.setattr(tracker_mod, "ADSBLOL_API_KEY", "sk-lol-test")
@@ -496,8 +496,10 @@ def test_with_the_key_the_day_share_is_spread_and_kept(monkeypatch):
     trk._adsb_key_used = 0
     trk._adsb_sent = [_time.monotonic() - 10]
     assert trk._adsb_turn() is False                 # 10 s ago: too soon
-    trk._adsb_sent = [_time.monotonic() - 40]
-    assert trk._adsb_turn() is True                  # a day's share allows ~every 38 s at most
+    trk._adsb_sent = [_time.monotonic() - 14]
+    assert trk._adsb_turn() is False                 # 14 s ago: still too soon
+    trk._adsb_sent = [_time.monotonic() - 16]
+    assert trk._adsb_turn() is True                  # every 15 s with the key
     assert trk._adsb_key_used == 1
     trk._adsb_sent = [_time.monotonic() - 4000]
     trk._adsb_key_used = tracker_mod.ADSB_KEY_DAILY_BUDGET - tracker_mod.ADSB_SPARE
