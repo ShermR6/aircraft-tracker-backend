@@ -362,10 +362,11 @@ def test_nothing_flying_costs_only_the_lookout(monkeypatch):
 
 
 def test_with_the_key_the_lookout_is_every_15_seconds(monkeypatch):
-    """Nothing flying: with the key adsb.lol still looks every 15 s, so a
-    takeoff FlyItalyADSB misses is seen within 15 s."""
+    """Nothing flying: with the key adsb.lol still looks as often as the day
+    allows, never closer than 15 s."""
     trk, asked = _network(monkeypatch, {})
     monkeypatch.setattr(tracker_mod, "ADSBLOL_API_KEY", "sk-lol-test")
+    monkeypatch.setattr(tracker_mod, "ADSB_KEY_DAILY_BUDGET", 6800)   # a limit big enough for the 15 s floor
     trk._adsb_key_used = 0
     _state(trk, on_ground=True)
     assert tracker_mod.ADSB_LOOKOUT_SECONDS_KEYED == 15
@@ -490,10 +491,11 @@ def test_the_feeder_key_is_sent(monkeypatch):
 
 
 def test_with_the_key_the_day_share_is_spread_and_kept(monkeypatch):
-    """A day gets ADSB_KEY_DAILY_BUDGET (under 7,200), at most every 15 s."""
+    """A day gets ADSB_KEY_DAILY_BUDGET, at most every 15 s."""
     from datetime import datetime as _dt, timezone as _tz
     import time as _time
     monkeypatch.setattr(tracker_mod, "ADSBLOL_API_KEY", "sk-lol-test")
+    monkeypatch.setattr(tracker_mod, "ADSB_KEY_DAILY_BUDGET", 6800)
     trk = api.main.tracker
     trk._adsb_left = None
     trk._adsb_key_day = _dt.now(_tz.utc).date()
@@ -511,3 +513,39 @@ def test_with_the_key_the_day_share_is_spread_and_kept(monkeypatch):
     trk._adsb_key_day = None                         # a new UTC day: a fresh share
     assert trk._adsb_turn() is True
     assert trk._adsb_key_used == 1
+
+
+def test_the_key_budget_follows_its_1000_a_day_limit(monkeypatch):
+    """4 Dec: the key's day limit dropped to 1,000. Spread to 00:00 UTC that
+    is one request about every 90 s, not every 15 s."""
+    from datetime import datetime as _dt, timezone as _tz
+    import time as _time
+    monkeypatch.setattr(tracker_mod, "ADSBLOL_API_KEY", "sk-lol-test")
+    assert tracker_mod.ADSBLOL_KEY_DAILY_LIMIT == 1000 and tracker_mod.ADSB_KEY_DAILY_BUDGET < 1000
+    trk = api.main.tracker
+    trk._adsb_left = None
+    trk._adsb_key_day = _dt.now(_tz.utc).date()
+    utc = _dt.now(_tz.utc)
+    to_midnight = 86400 - (utc.hour * 3600 + utc.minute * 60 + utc.second)
+    trk._adsb_key_used = 0
+    pace = to_midnight / (tracker_mod.ADSB_KEY_DAILY_BUDGET - tracker_mod.ADSB_SPARE)
+    trk._adsb_sent = [_time.monotonic() - max(16, pace - 5)]
+    assert trk._adsb_turn() is (pace - 5 < 16 and pace <= 16)    # not yet, unless the day is nearly over
+    trk._adsb_sent = [_time.monotonic() - pace - 1]
+    assert trk._adsb_turn() is True
+
+
+def test_after_a_restart_the_day_is_assumed_partly_spent(monkeypatch):
+    from datetime import datetime as _dt, timezone as _tz
+    monkeypatch.setattr(tracker_mod, "ADSBLOL_API_KEY", "sk-lol-test")
+    trk = api.main.tracker
+    for attr in ("_adsb_key_day", "_adsb_key_used"):
+        if hasattr(trk, attr):
+            delattr(trk, attr)
+    trk._adsb_left = None
+    trk._adsb_sent = []
+    trk._adsb_turn()
+    utc = _dt.now(_tz.utc)
+    gone = utc.hour * 3600 + utc.minute * 60 + utc.second
+    expected = int(tracker_mod.ADSB_KEY_DAILY_BUDGET * gone / 86400)
+    assert expected <= trk._adsb_key_used <= expected + 2

@@ -138,22 +138,27 @@ ADSB_FRESH_SECONDS = 20
 ADSB_DAILY_BUDGET = 480
 ADSB_SPARE = 15
 # With adsb.lol's feeder key (ADSBLOL_API_KEY, issued 29 Nov 2026, expires
-# 27 Feb 2027): 7,200 a day and 1,000 an hour, on fixed UTC windows. (The
-# week and month limits, 18,000 and 72,000, left the key's portal on 30 Nov
-# 2026; the budget was 2,300 a day for them until then.) A day's use is held
-# to ADSB_KEY_DAILY_BUDGET, spread to the next 00:00 UTC, and requests are
-# at least ADSB_KEY_MIN_SECONDS apart: 15 s around the clock is 5,760 a day.
-# Requests still go out only while something flies, so quiet hours leave more
-# for busy ones.
+# 27 Feb 2027). Its limits are set by adsb.lol and have changed: 7,200 a day
+# when issued, 1,000 a day (and 300 an hour, 120 a minute, 20 per 30 s) since
+# 4 Dec 2026, when the old 6,800 budget ran into "rate limit exceeded: 1d
+# requests window". ADSBLOL_KEY_DAILY_LIMIT holds the current day limit (see
+# the key's page at adsb.lol/portal), so a change there needs no code. A
+# day's use is held under it, spread to the next 00:00 UTC (when adsb.lol's
+# day resets), and requests are at least ADSB_KEY_MIN_SECONDS apart. At
+# 1,000 a day that is one about every 90 s on average; an aircraft near its
+# field that FlyItalyADSB lost still gets one within ADSB_URGENT_SECONDS.
+# After a restart the day is assumed used in proportion to the hours gone,
+# so a mid-day deploy cannot spend the day twice.
 ADSBLOL_API_KEY = os.getenv("ADSBLOL_API_KEY", "").strip()
-ADSB_KEY_DAILY_BUDGET = 6800
+ADSBLOL_KEY_DAILY_LIMIT = int(os.getenv("ADSBLOL_KEY_DAILY_LIMIT", "1000") or 1000)
+ADSB_KEY_DAILY_BUDGET = max(50, ADSBLOL_KEY_DAILY_LIMIT - 40)
 ADSB_KEY_MIN_SECONDS = 15
 # adsb.lol is a lookout too: while nothing seems to fly it is still asked this
 # often, so a plane FlyItalyADSB misses (thinner around DFW) and no receiver
 # hears is noticed, and its quick turns start. With the key that is every
-# ADSB_KEY_MIN_SECONDS, flying or not (since 30 Nov 2026, was 5 min: a
-# takeoff FlyItalyADSB missed could go unseen for up to 5 min); 15 s around
-# the clock is 5,760 a day. Without it, every 15 min so the 500 a day lasts.
+# ADSB_KEY_MIN_SECONDS, flying or not, as far as the day's budget allows
+# (at 1,000 a day, about every 90 s). Without it, every 15 min so the 500 a
+# day lasts.
 ADSB_LOOKOUT_SECONDS_KEYED = ADSB_KEY_MIN_SECONDS
 ADSB_LOOKOUT_SECONDS = 15 * 60
 ADSB_URGENT_SECONDS = 60
@@ -1138,12 +1143,17 @@ class CloudAircraftTracker:
             # faster than adsb.lol's own count (headers) allows either.
             from datetime import timezone as _tz
             utc = datetime.now(_tz.utc)
-            if getattr(self, "_adsb_key_day", None) != utc.date():
+            gone = utc.hour * 3600 + utc.minute * 60 + utc.second
+            if not hasattr(self, "_adsb_key_day"):
+                # Just started: what was spent before the restart is unknown.
+                self._adsb_key_day = utc.date()
+                self._adsb_key_used = int(ADSB_KEY_DAILY_BUDGET * gone / 86400)
+            elif self._adsb_key_day != utc.date():
                 self._adsb_key_day, self._adsb_key_used = utc.date(), 0
             spend = ADSB_KEY_DAILY_BUDGET - ADSB_SPARE - self._adsb_key_used
             if spend <= 0:
                 return False
-            to_midnight = 86400 - (utc.hour * 3600 + utc.minute * 60 + utc.second)
+            to_midnight = 86400 - gone
             pace = max(ADSB_KEY_MIN_SECONDS, to_midnight / spend)
             if left is not None:
                 if left - ADSB_SPARE <= 0:
