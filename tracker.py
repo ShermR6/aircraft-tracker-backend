@@ -26,7 +26,8 @@ import coverage
 import heard
 from alert_rules import send_channels_for_tier, routed_integrations, approach_headings, heading_allowed
 from models import read_optional_column
-from plans import live_license, plan_tier, sms_over_limit, tracked_aircraft_limit
+import orgs
+from plans import live_license, plan_tier, sms_limit, sms_over_limit, sms_sent_this_month, tracked_aircraft_limit
 
 
 def _is_safe_public_url(url: str) -> bool:
@@ -1365,6 +1366,8 @@ class CloudAircraftTracker:
                     ).all()
                     if i.type in allowed_channels
                 ]
+                # Members' own phones and addresses, on top of the shared channels.
+                people = orgs.load_people(db, user.id, tier) if user else None
                 for notification in notifications:
                     tracker = self.user_trackers.get(user_id)
                     if tracker:
@@ -1372,9 +1375,10 @@ class CloudAircraftTracker:
                     alert_type = notification['type']
                     template = alert_settings.get(alert_type, self.get_default_template(alert_type))
                     message = self.format_message(template, notification)
-                    for integration in routed_integrations(integrations, routing, alert_type):
+                    shared = routed_integrations(integrations, routing, alert_type)
+                    for integration in shared:
                         # Texts cost money per message: each account has a monthly allowance.
-                        capped = integration.type == 'sms' and sms_over_limit(db, user.id)
+                        capped = integration.type == 'sms' and sms_over_limit(db, user.id, tier=tier)
                         success = False if capped else await self.send_via_integration(integration, message)
                         db.add(NotificationLog(
                             user_id=user_id,
@@ -1385,10 +1389,42 @@ class CloudAircraftTracker:
                             status='limit' if capped else ('sent' if success else 'failed'),
                             sent_at=datetime.utcnow()
                         ))
+                    if people and people.members:
+                        await self.send_to_members(db, user.id, tier, people, notification['tail'], alert_type, message, shared)
 
             db.commit()
         finally:
             db.close()
+
+    async def send_to_members(self, db, account_id, tier: str, people, tail: str, alert_type: str, message: str, shared) -> int:
+        """Send one alert to the members who want it on their own phone or
+        email, and log each. Returns how many went out. All the emails are one
+        call to Resend and the texts go at once: the tracker waits for this,
+        and an organization can have any number of people."""
+        wanted = orgs.targets(people, tail, alert_type, shared)
+        if not wanted:
+            return 0
+        texts = [t for t in wanted if t.type == "sms"]
+        emails = [t for t in wanted if t.type == "email"]
+        left = 0
+        if texts:
+            db.flush()     # count the texts this batch has already sent
+            left = max(0, sms_limit(tier) - sms_sent_this_month(db, account_id))
+        now_texts = texts[:left]
+        results = await asyncio.gather(
+            self.send_email_to_each([t.config["to_email"] for t in emails], message),
+            *(self.send_via_integration(t, message) for t in now_texts),
+            return_exceptions=True,
+        )
+        status = {id(t): "limit" for t in texts[left:]}
+        status.update({id(t): "sent" if results[0] is True else "failed" for t in emails})
+        status.update({id(t): "sent" if r is True else "failed" for t, r in zip(now_texts, results[1:])})
+        for t in wanted:
+            db.add(NotificationLog(
+                user_id=account_id, aircraft_tail=tail, alert_type=alert_type, message=message,
+                integration_type=t.type, status=status[id(t)], recipient=t.name[:120], sent_at=datetime.utcnow(),
+            ))
+        return sum(1 for s in status.values() if s == "sent")
 
     async def _send_team_notifications_by_id(self, team_id: str, notifications: List[dict], db):
         """Fan out team tracker alerts to on-duty member channels, with on-duty filtering and escalation."""
@@ -1781,10 +1817,14 @@ class CloudAircraftTracker:
 
     async def send_email(self, config: dict, message: str) -> bool:
         """Send email notification via Resend"""
-        import os
         to_email = config.get('to_email')
-        if not to_email:
-            return False
+        return await self.send_email_to_each([to_email], message) if to_email else False
+
+    async def send_email_to_each(self, addresses: List[str], message: str) -> bool:
+        """The same alert to each address, as separate emails."""
+        import os
+        if not addresses:
+            return True
 
         resend_api_key = os.environ.get('RESEND_API_KEY')
         if not resend_api_key:
@@ -1808,27 +1848,31 @@ class CloudAircraftTracker:
         </div>
         """
 
+        email = {
+            'from': 'FinalPing <noreply@finalpingapp.com>',
+            'subject': f'✈️ FinalPing: {message.split(chr(10))[0].replace("**", "")[:60].strip()}',
+            'html': html,
+        }
+        ok = True
         async with aiohttp.ClientSession() as session:
-            async with session.post(
-                'https://api.resend.com/emails',
-                headers={
-                    'Authorization': f'Bearer {resend_api_key}',
-                    'Content-Type': 'application/json',
-                },
-                json={
-                    'from': 'FinalPing <noreply@finalpingapp.com>',
-                    'to': [to_email],
-                    'subject': f'✈️ FinalPing: {message.split(chr(10))[0].replace("**", "")[:60].strip()}',
-                    'html': html,
-                },
-                timeout=aiohttp.ClientTimeout(total=10)
-            ) as response:
-                if response.status == 200:
-                    return True
-                else:
-                    error = await response.text()
-                    print(f"Resend error: {error}")
-                    return False
+            # Resend takes 100 emails in one batch call, and few calls a second.
+            for start in range(0, len(addresses), 100):
+                chunk = [{**email, 'to': [to]} for to in addresses[start:start + 100]]
+                single = len(chunk) == 1
+                async with session.post(
+                    'https://api.resend.com/emails' if single else 'https://api.resend.com/emails/batch',
+                    headers={
+                        'Authorization': f'Bearer {resend_api_key}',
+                        'Content-Type': 'application/json',
+                    },
+                    json=chunk[0] if single else chunk,
+                    timeout=aiohttp.ClientTimeout(total=10)
+                ) as response:
+                    if response.status != 200:
+                        error = await response.text()
+                        print(f"Resend error: {error}")
+                        ok = False
+        return ok
 
     async def send_sms(self, config: dict, message: str) -> bool:
         """Send SMS via Twilio"""

@@ -1,9 +1,11 @@
 """What an account's plan allows right now.
 
-Since 2026-11-13 there is one paid Personal plan. "starter", "premium" and
-"pro" are the same plan under the names older licences were sold as, and an
-account with no live licence is "free": it can sign in, but nothing is tracked
-and no alerts go out until it starts a trial or subscribes.
+Since 2026-12-16 the plan sold is "org": one account shared by any number of
+people (orgs.py). "starter", "premium" and "pro" are the single-person plan
+sold before it, under three names: those subscriptions keep their price and
+their limits, plus room for two more people. An account with no live licence
+is "free": it can sign in, but nothing is tracked and no alerts go out until
+it starts a trial or subscribes.
 
 Shared by main.py and tracker.py so the two cannot disagree.
 """
@@ -19,7 +21,20 @@ from models import License, NotificationLog
 LICENSE_GRACE_PERIOD = timedelta(hours=48)
 
 # Text messages are the one channel that costs money per alert.
-SMS_MONTHLY_LIMIT = int(os.getenv("SMS_MONTHLY_LIMIT", "100"))
+# Shared by everyone in the organization.
+SMS_MONTHLY_LIMIT = int(os.getenv("SMS_MONTHLY_LIMIT", "100"))            # plans sold before "org"
+SMS_ORG_MONTHLY_LIMIT = int(os.getenv("SMS_ORG_MONTHLY_LIMIT", "500"))
+
+
+def sms_limit(tier: str) -> int:
+    return SMS_ORG_MONTHLY_LIMIT if tier in ("org", "owner") else SMS_MONTHLY_LIMIT
+
+
+def member_limit(tier: str):
+    """How many people, the owner included, or None for any number."""
+    if tier in ("org", "owner") or str(tier).startswith("team-"):
+        return None
+    return 1 if tier == "free" else 3
 
 # The free plan a receiver earns by feeding adsb.lol (tier "feeder", since
 # 2026-11-19): meant for hobbyists, so it is capped below what a flight school
@@ -67,6 +82,6 @@ def sms_sent_this_month(db, user_id, now: datetime = None) -> int:
     ).count()
 
 
-def sms_over_limit(db, user_id, now: datetime = None) -> bool:
+def sms_over_limit(db, user_id, now: datetime = None, tier: str = "starter") -> bool:
     """True once this account has used its text messages for the calendar month (UTC)."""
-    return sms_sent_this_month(db, user_id, now) >= SMS_MONTHLY_LIMIT
+    return sms_sent_this_month(db, user_id, now) >= sms_limit(tier)

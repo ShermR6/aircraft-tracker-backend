@@ -3,7 +3,7 @@ Database Models
 SQLAlchemy ORM models for PostgreSQL
 """
 
-from sqlalchemy import Column, String, Boolean, Integer, Float, DateTime, ForeignKey, JSON, Text, BigInteger
+from sqlalchemy import Column, String, Boolean, Integer, Float, DateTime, ForeignKey, JSON, Text, BigInteger, UniqueConstraint
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import relationship, deferred
 import logging
@@ -280,6 +280,55 @@ class NotificationLog(Base):
     integration_type = Column(String(50), nullable=False)
     status = Column(String(20), default="sent")
     sent_at = Column(DateTime, default=datetime.utcnow)
+    # Whose own phone or email it went to. None: one of the shared channels.
+    recipient = deferred(Column(String(120), nullable=True))
+
+
+class Organization(Base):
+    """An account several people share: its owner's. See orgs.py."""
+    __tablename__ = "organizations"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    owner_user_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, unique=True)
+    name = Column(String(60), nullable=True)          # None: the owner's own name
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class OrgMember(Base):
+    """Someone in an organization, and the alerts they get on their own phone
+    or email. The owner has a row too."""
+    __tablename__ = "org_members"
+    __table_args__ = (UniqueConstraint("org_id", "user_id", name="uq_org_member"),)
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    org_id = Column(UUID(as_uuid=True), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    role = Column(String(10), nullable=False, default="member")   # owner, admin, member
+    joined_at = Column(DateTime, default=datetime.utcnow)
+
+    alert_email = Column(String(255), nullable=True)  # None: the address they sign in with
+    alert_phone = Column(String(20), nullable=True, index=True)
+    email_on = Column(Boolean, nullable=False, default=False)
+    sms_on = Column(Boolean, nullable=False, default=False)
+    muted = Column(Boolean, nullable=False, default=False)
+    aircraft_ids = Column(JSON(none_as_null=True), nullable=True)  # None: every aircraft
+    off_types = Column(JSON(none_as_null=True), nullable=True)     # alert types not wanted: ["10nm", "takeoff"]
+
+
+class OrgInvite(Base):
+    """An emailed invite. Only a hash of the link's token is kept."""
+    __tablename__ = "org_invites"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    org_id = Column(UUID(as_uuid=True), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True)
+    email = Column(String(255), nullable=False)
+    role = Column(String(10), nullable=False, default="member")
+    token_hash = Column(String(64), nullable=False, unique=True, index=True)
+    invited_by = Column(UUID(as_uuid=True), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    sent_at = Column(DateTime, default=datetime.utcnow)
+    expires_at = Column(DateTime, nullable=False)
+    accepted_at = Column(DateTime, nullable=True)
 
 
 class SavedLocation(Base):

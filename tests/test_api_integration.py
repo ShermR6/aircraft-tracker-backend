@@ -80,6 +80,8 @@ def _current_user():
 
 main.app.dependency_overrides[main.get_current_user] = _current_user
 main.app.dependency_overrides[main.get_ground_user] = _current_user
+main.app.dependency_overrides[main.get_person] = _current_user
+main.app.dependency_overrides[main.get_admin_user] = _current_user
 client = TestClient(main.app)   # no context manager: startup (tracker loop) never runs
 
 

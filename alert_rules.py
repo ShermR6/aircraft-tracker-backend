@@ -16,8 +16,9 @@ ALL_CHANNELS = ["discord", "email", "slack", "teams", "google_chat", "sms", "tel
 PLAN_CHANNELS = {
     # No live licence: nothing is delivered.
     "free":         [],
-    # One paid Personal plan since 2026-11-13. The three names are what older
-    # licences were sold as; they are the same plan now.
+    # The plan sold since 2026-12-16, for an organization.
+    "org":          ALL_CHANNELS,
+    # The single-person plan before it, under the three names it was sold as.
     "starter":      ALL_CHANNELS,
     "premium":      ALL_CHANNELS,
     "pro":          ALL_CHANNELS,

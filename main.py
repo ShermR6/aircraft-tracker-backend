@@ -9,7 +9,7 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, undefer
 from sqlalchemy import func, text
 from sqlalchemy.exc import OperationalError
 from fastapi.responses import JSONResponse
@@ -46,6 +46,7 @@ sentry_sdk.init(
 )
 
 from database import get_db, engine, Base, SessionLocal
+import orgs
 from models import User, License, Aircraft, AlertSetting, Integration, AirportConfig, SavedLocation, Team, TeamMember, TeamChannel, TeamAircraft, TeamAirportConfig, TeamAlertSetting, TeamInviteToken, TeamRole, AircraftClaim, TeamShift, TeamShiftMember, TeamDutyOverride, ExpectedArrival, EscalationConfig, AlertEscalation
 from schemas import (
     LicenseActivation, LicenseResponse,
@@ -155,7 +156,7 @@ LICENSE_DURATION_DAYS = 30
 
 # Grace period after expiry before blocking access — gives the Stripe renewal
 # webhook time to arrive and extend the license before users go dark.
-from plans import FEEDER_AIRCRAFT, LICENSE_GRACE_PERIOD, SMS_MONTHLY_LIMIT, tracked_aircraft_limit, live_license, plan_tier, sms_over_limit, sms_sent_this_month  # noqa: E402
+from plans import FEEDER_AIRCRAFT, LICENSE_GRACE_PERIOD, SMS_MONTHLY_LIMIT, tracked_aircraft_limit, live_license, member_limit, plan_tier, sms_limit, sms_over_limit, sms_sent_this_month  # noqa: E402
 from feeder import (  # noqa: E402
     claim_devices, device_status, feeder_summary, is_feeder_license, record_feed_minute,
     sync_feeder_license,
@@ -174,9 +175,11 @@ TIER_LIMITS = {
     # the tracker delivers to exactly what can be connected here.
     # No live licence: the account can sign in, but nothing can be set up or tracked.
     "free":         {"aircraft": 0,    "zones": 0,  "locations": 0,    "integrations": 0,    "channels": PLAN_CHANNELS["free"]},
-    # One paid Personal plan since 2026-11-13: 15 aircraft, nothing else capped
-    # (texts have their own monthly cap in plans.py). The three names are what
-    # older licences were sold as. An unknown personal tier gets the same plan.
+    # The plan sold since 2026-12-16: 15 aircraft and nothing else capped. How
+    # many people and texts each plan covers is in plans.py.
+    "org":          {"aircraft": 15,   "zones": None, "locations": None, "integrations": None, "channels": PLAN_CHANNELS["org"]},
+    # The single-person plan before it, under the three names it was sold as.
+    # An unknown personal tier gets the same plan.
     "starter":      {"aircraft": 15,   "zones": None, "locations": None, "integrations": None, "channels": PLAN_CHANNELS["starter"]},
     "premium":      {"aircraft": 15,   "zones": None, "locations": None, "integrations": None, "channels": PLAN_CHANNELS["premium"]},
     "pro":          {"aircraft": 15,   "zones": None, "locations": None, "integrations": None, "channels": PLAN_CHANNELS["pro"]},
@@ -277,8 +280,8 @@ def _authenticate_device_key(token: str, db: Session) -> User:
     return user
 
 
-def _authenticate_jwt(token: str, db: Session) -> User:
-    """Decode a JWT and return the user, enforcing license expiry."""
+def _person_from_jwt(token: str, db: Session) -> User:
+    """Decode a JWT and return the person who signed in."""
     try:
         payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
         user_id: str = payload.get("sub")
@@ -292,17 +295,64 @@ def _authenticate_jwt(token: str, db: Session) -> User:
     user = db.query(User).filter(User.id == user_id).first()
     if user is None:
         raise HTTPException(status_code=401, detail="User not found")
+    return user
+
+
+ADMINS_ONLY = "Only an admin of your organization can change this."
+
+
+def _authenticate_jwt(token: str, db: Session, changes: bool = False) -> User:
+    """The account the signed-in person works in: their own, or the owner's of
+    the organization they were invited to (orgs.py). Enforces licence expiry.
+
+    Every route that asks for get_current_user is scoped to this account. With
+    `changes`, an organization's plain members are refused: the check is here
+    rather than on each route so a new one cannot forget it."""
+    ws = orgs.workspace(db, _person_from_jwt(token, db))
+    if changes and ws.role == "member":
+        raise HTTPException(status_code=403, detail=ADMINS_ONLY)
+    account = ws.account
 
     # Check license expiry — free accounts (no license) are allowed through
-    if user.license_id:
-        license = db.query(License).filter(License.id == user.license_id).first()
+    if account.license_id:
+        license = db.query(License).filter(License.id == account.license_id).first()
         # A lapsed free plan for feeding is simply no plan: the account drops
         # to the preview and gets the plan back by feeding again.
         if (license and not is_feeder_license(license) and license.expires_at
                 and license.expires_at + LICENSE_GRACE_PERIOD < datetime.utcnow()):
             raise HTTPException(status_code=401, detail="license_expired")
 
-    return user
+    return account
+
+
+def _session_token(request: Request, credentials: HTTPAuthorizationCredentials) -> str:
+    """The website session's token. Device keys are intentionally NOT accepted:
+    they are scoped to /api/ground/* via get_ground_user, so a leaked device key
+    cannot authenticate the full API (billing, integrations, account management)."""
+    token = credentials.credentials
+    if _looks_like_device_key(token):
+        raise HTTPException(status_code=401, detail="Invalid token")
+    require_website(request)
+    return token
+
+
+async def get_person(
+    request: Request,
+    credentials: HTTPAuthorizationCredentials = Depends(security),
+    db: Session = Depends(get_db)
+) -> User:
+    """Who signed in, whichever organization's account they work in. Only for
+    what is about the person: everything else wants get_current_user."""
+    return _person_from_jwt(_session_token(request, credentials), db)
+
+
+async def get_admin_user(
+    request: Request,
+    credentials: HTTPAuthorizationCredentials = Depends(security),
+    db: Session = Depends(get_db)
+) -> User:
+    """get_current_user, refusing plain members even to read."""
+    return _authenticate_jwt(_session_token(request, credentials), db, changes=True)
 
 
 async def get_current_user(
@@ -310,16 +360,9 @@ async def get_current_user(
     credentials: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ) -> User:
-    """Verify a JWT and return the current user.
-
-    Device keys are intentionally NOT accepted here — they are scoped to the
-    /api/ground/* endpoints via get_ground_user, so a leaked device key cannot
-    authenticate the full API (billing, integrations, account management)."""
-    token = credentials.credentials
-    if _looks_like_device_key(token):
-        raise HTTPException(status_code=401, detail="Invalid token")
-    require_website(request)
-    return _authenticate_jwt(token, db)
+    """Verify a JWT and return the account it works in (see _authenticate_jwt).
+    A plain member of an organization may read it, not change it."""
+    return _authenticate_jwt(_session_token(request, credentials), db, changes=request.method not in ("GET", "HEAD"))
 
 
 async def get_ground_user(
@@ -334,7 +377,7 @@ async def get_ground_user(
     if _looks_like_device_key(token):
         return _authenticate_device_key(token, db)
     require_website(request)
-    return _authenticate_jwt(token, db)
+    return _authenticate_jwt(token, db, changes=request.method not in ("GET", "HEAD"))
 
 
 @app.post("/api/auth/refresh", dependencies=[Depends(require_website)])
@@ -367,8 +410,9 @@ async def refresh_token(
     if user is None:
         raise HTTPException(status_code=401, detail="User not found")
     
-    if user.license_id:
-        license = db.query(License).filter(License.id == user.license_id).first()
+    account = orgs.workspace(db, user).account
+    if account.license_id:
+        license = db.query(License).filter(License.id == account.license_id).first()
         if license and license.expires_at and license.expires_at + LICENSE_GRACE_PERIOD < datetime.utcnow():
             raise HTTPException(status_code=401, detail="license_expired")
 
@@ -702,7 +746,9 @@ async def google_desktop_login(
     # Without this, signing in with Google never picked up a plan at all.
     await refresh_entitlement(db, user, await entitlement_without_holding_db(db, email))
 
-    license = db.query(License).filter(License.id == user.license_id).first() if user.license_id else None
+    # In someone else's organization, it is that account's plan that counts.
+    account = orgs.workspace(db, user).account
+    license = db.query(License).filter(License.id == account.license_id).first() if account.license_id else None
     tier = "free"
     expires_at = None
     if license:
@@ -760,7 +806,9 @@ async def ground_ingest(
         if i.type in allowed_channels
     ]
 
-    if not integrations:
+    tier = get_user_tier(current_user, db)
+    people = orgs.load_people(db, current_user.id, tier)
+    if not integrations and not people.members:
         return {"message": "No integrations configured", "alerts_sent": 0}
 
     # Per-event routing: skip the integrations switched off for this alert type.
@@ -799,7 +847,7 @@ async def ground_ingest(
     alerts_sent = 0
     for integration in integrations:
         try:
-            capped = integration.type == "sms" and sms_over_limit(db, current_user.id)
+            capped = integration.type == "sms" and sms_over_limit(db, current_user.id, tier=tier)
             success = False if capped else await tracker.send_via_integration(integration, message)
             log_entry = NotificationLog(
                 user_id=current_user.id,
@@ -815,13 +863,14 @@ async def ground_ingest(
                 alerts_sent += 1
         except Exception as e:
             logger.error("Ground ingest send error: %s", e)
+    alerts_sent += await tracker.send_to_members(db, current_user.id, tier, people, tail, alert_type, message, integrations)
 
     db.commit()
 
     _gs.ground_last_seen[str(current_user.id)] = datetime.utcnow()
 
     return {
-        "message": f"Alert processed — {alerts_sent}/{len(integrations)} notifications sent",
+        "message": f"Alert processed — {alerts_sent} notifications sent",
         "alert_type": alert_type,
         "tail": tail,
         "alerts_sent": alerts_sent,
@@ -1053,7 +1102,7 @@ def _new_device_key(db: Session) -> str:
 async def ground_key(
     request: Request,
     reveal: bool = False,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_admin_user),
     db: Session = Depends(get_db),
 ):
     """The account's Ground Station device key, treated like an API key.
@@ -1082,7 +1131,7 @@ async def ground_key(
 @limiter.limit("5/minute")
 async def ground_key_rotate(
     request: Request,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_admin_user),
     db: Session = Depends(get_db),
 ):
     """Replace the device key, for when the old one may have been seen.
@@ -1417,9 +1466,10 @@ async def activate_license(
 @app.get("/api/user/me", response_model=UserResponse)
 async def get_current_user_info(
     current_user: User = Depends(get_current_user),
+    person: User = Depends(get_person),
     db: Session = Depends(get_db)
 ):
-    """Get current user information"""
+    """Who is signed in, and the plan of the account they work in."""
     from sqlalchemy import desc
 
     # Refresh the entitlement from the website before reporting a tier. Without
@@ -1484,17 +1534,21 @@ async def get_current_user_info(
                 if tl and (not tl.expires_at or tl.expires_at + LICENSE_GRACE_PERIOD > datetime.utcnow()):
                     team_license_valid = True
 
+    ws = orgs.workspace(db, person)
+
     return UserResponse(
-        id=str(current_user.id),
-        email=current_user.email,
-        display_name=current_user.display_name,
+        id=str(person.id),
+        email=person.email,
+        display_name=person.display_name,
+        org_name=orgs.org_name(ws.org, ws.account),
+        org_role=ws.role,
         license_tier=display_tier,
         plan_source="feeder" if is_feeder_license(license) else None,
         activated_at=license.activated_at if license else None,
         # The free plan for feeding has no end date to show: it runs while
         # the receiver keeps feeding.
         expires_at=license.expires_at if license and not license.tier.startswith("team-") and not is_feeder_license(license) else None,
-        created_at=current_user.created_at,
+        created_at=person.created_at,
         has_team=has_team,
         team_id=team_id,
         team_name=team_name,
@@ -1532,6 +1586,7 @@ async def provision_license(
         "starter": 100,
         "premium": 100,
         "pro": -1,
+        "org": -1,
         "team-starter": 100,
         "team-premium": 100,
         "team-pro": -1,
@@ -2250,9 +2305,12 @@ async def delete_airport_config(
 @app.get("/api/integrations", response_model=List[IntegrationResponse])
 async def get_integrations(
     current_user: User = Depends(get_current_user),
+    person: User = Depends(get_person),
     db: Session = Depends(get_db)
 ):
-    """Get all integrations"""
+    """Get all integrations. A plain member of an organization sees which
+    channels there are, not the webhook addresses and numbers behind them."""
+    hidden = orgs.workspace(db, person).role == "member"
     integrations = db.query(Integration).filter(
         Integration.user_id == current_user.id
     ).all()
@@ -2261,7 +2319,7 @@ async def get_integrations(
         IntegrationResponse(
             id=str(i.id),
             type=i.type,
-            config=i.config,
+            config={} if hidden else i.config,
             enabled=i.enabled,
             created_at=i.created_at
         )
@@ -2280,7 +2338,7 @@ async def get_sms_usage(
     resets = (month_start + timedelta(days=32)).replace(day=1)
     return {
         "sent": sms_sent_this_month(db, current_user.id, now),
-        "limit": SMS_MONTHLY_LIMIT,
+        "limit": sms_limit(get_user_tier(current_user, db)),
         "resets_at": resets.isoformat(),
     }
 
@@ -2414,6 +2472,234 @@ async def update_integration(
 
 
 # ============================================================================
+# ORGANIZATION: the people who share this account (orgs.py)
+# ============================================================================
+
+def _org_error(e: "orgs.OrgError") -> HTTPException:
+    return HTTPException(status_code=e.status, detail=e.detail)
+
+
+def _org_admin(db, person):
+    ws = orgs.workspace(db, person)
+    if ws.role == "member":
+        raise HTTPException(status_code=403, detail=ADMINS_ONLY)
+    return ws
+
+
+def _invite_json(i) -> dict:
+    return {"id": str(i.id), "email": i.email, "role": i.role,
+            "sent_at": i.sent_at.isoformat(), "expires_at": i.expires_at.isoformat()}
+
+
+@app.get("/api/org")
+async def get_org(person: User = Depends(get_person), db: Session = Depends(get_db)):
+    """The organization this person works in and who is in it."""
+    ws = orgs.workspace(db, person)
+    org = ws.org or orgs.ensure_org(db, ws.account)
+    invites = orgs.pending_invites(db, org) if ws.role != "member" else []
+    return {
+        "name": orgs.org_name(org, ws.account),
+        "role": ws.role,
+        "member_limit": member_limit(get_user_tier(ws.account, db)),
+        "members": [
+            {
+                "id": str(m.id),
+                "name": orgs.person_name(u),
+                "email": u.email,
+                "role": m.role,
+                "you": u.id == person.id,
+                # Which of their own alerts are on, not where they go.
+                "email_on": m.email_on and not m.muted,
+                "sms_on": m.sms_on and not m.muted,
+                "joined_at": m.joined_at.isoformat() if m.joined_at else None,
+            }
+            for m, u in orgs.members_of(db, org)
+        ],
+        "invites": [_invite_json(i) for i in invites],
+    }
+
+
+@app.put("/api/org")
+async def rename_org(body: dict, person: User = Depends(get_person), db: Session = Depends(get_db)):
+    ws = _org_admin(db, person)
+    try:
+        name = orgs.clean_name(body.get("name"))
+    except orgs.OrgError as e:
+        raise _org_error(e)
+    org = orgs.ensure_org(db, ws.account)
+    org.name = name
+    db.commit()
+    return {"name": orgs.org_name(org, ws.account)}
+
+
+@app.post("/api/org/invites")
+async def invite_to_org(body: dict, person: User = Depends(get_person), db: Session = Depends(get_db)):
+    """Make an invite. The website emails the link: `token` is in this answer
+    and nowhere else."""
+    ws = _org_admin(db, person)
+    try:
+        invite, token = orgs.create_invite(db, ws, body.get("email"), body.get("role") or "member")
+    except orgs.OrgError as e:
+        raise _org_error(e)
+    return {**_invite_json(invite), "token": token,
+            "org_name": orgs.org_name(orgs.org_of(db, ws.account), ws.account), "inviter": orgs.person_name(person)}
+
+
+def _own_invite(db, ws, invite_id: str):
+    org = orgs.org_of(db, ws.account)
+    try:
+        wanted = uuid.UUID(invite_id)
+    except ValueError:
+        wanted = None
+    invite = next((i for i in orgs.pending_invites(db, org) if i.id == wanted), None) if org else None
+    if invite is None:
+        raise HTTPException(status_code=404, detail="That invite is no longer open.")
+    if invite.role == "admin" and ws.role != "owner":
+        raise HTTPException(status_code=403, detail="Only the owner can change an admin's invite.")
+    return org, invite
+
+
+@app.post("/api/org/invites/{invite_id}/resend")
+async def resend_invite(invite_id: str, person: User = Depends(get_person), db: Session = Depends(get_db)):
+    ws = _org_admin(db, person)
+    org, invite = _own_invite(db, ws, invite_id)
+    try:
+        token = orgs.renew_invite(db, ws, invite)
+    except orgs.OrgError as e:
+        raise _org_error(e)
+    return {**_invite_json(invite), "token": token, "org_name": orgs.org_name(org, ws.account), "inviter": orgs.person_name(person)}
+
+
+@app.delete("/api/org/invites/{invite_id}")
+async def cancel_invite(invite_id: str, person: User = Depends(get_person), db: Session = Depends(get_db)):
+    _, invite = _own_invite(db, _org_admin(db, person), invite_id)
+    db.delete(invite)
+    db.commit()
+    return {"message": "Invite cancelled"}
+
+
+@app.get("/api/org/join")
+async def look_at_invite(token: str, person: User = Depends(get_person), db: Session = Depends(get_db)):
+    """What accepting this link would do, shown before it is accepted."""
+    invite = orgs.find_invite(db, token)
+    if invite is None:
+        raise HTTPException(status_code=404, detail="This invite has expired or was already used. Ask for a new one.")
+    org = db.query(orgs.Organization).filter(orgs.Organization.id == invite.org_id).first()
+    account = db.query(User).filter(User.id == org.owner_user_id).first()
+    own = orgs.workspace(db, person).role == "owner"
+    return {
+        "org_name": orgs.org_name(org, account),
+        "role": invite.role,
+        "problem": orgs.why_not_join(db, person, invite),
+        # Their own account stays as it is, but out of sight while they are in.
+        "own_aircraft": db.query(Aircraft).filter(Aircraft.user_id == person.id, Aircraft.active == True).count() if own else 0,
+    }
+
+
+@app.post("/api/org/join")
+async def join_org(body: dict, person: User = Depends(get_person), db: Session = Depends(get_db)):
+    invite = orgs.find_invite(db, body.get("token"))
+    if invite is None:
+        raise HTTPException(status_code=404, detail="This invite has expired or was already used. Ask for a new one.")
+    try:
+        org = orgs.accept_invite(db, person, invite)
+    except orgs.OrgError as e:
+        raise _org_error(e)
+    account = db.query(User).filter(User.id == org.owner_user_id).first()
+    return {"org_name": orgs.org_name(org, account)}
+
+
+@app.post("/api/org/leave")
+async def leave_org(person: User = Depends(get_person), db: Session = Depends(get_db)):
+    ws = orgs.workspace(db, person)
+    if ws.role == "owner":
+        raise HTTPException(status_code=400, detail="You own this organization, so you can't leave it.")
+    db.query(orgs.OrgMember).filter(orgs.OrgMember.org_id == ws.org.id, orgs.OrgMember.user_id == person.id).delete()
+    db.commit()
+    return {"message": "You have left the organization"}
+
+
+def _other_member(db, ws, member_id: str):
+    org = orgs.org_of(db, ws.account)
+    row = next((r for r in orgs.members_of(db, org) if str(r[0].id) == member_id), None) if org else None
+    if row is None:
+        raise HTTPException(status_code=404, detail="They are no longer in your organization.")
+    if row[0].role == "owner":
+        raise HTTPException(status_code=400, detail="The owner can't be changed or removed.")
+    return row[0]
+
+
+@app.put("/api/org/members/{member_id}")
+async def change_member_role(member_id: str, body: dict, person: User = Depends(get_person), db: Session = Depends(get_db)):
+    ws = _org_admin(db, person)
+    if ws.role != "owner":
+        raise HTTPException(status_code=403, detail="Only the owner can choose who is an admin.")
+    member = _other_member(db, ws, member_id)
+    if body.get("role") not in ("admin", "member"):
+        raise HTTPException(status_code=400, detail="Choose member or admin.")
+    member.role = body["role"]
+    db.commit()
+    return {"id": member_id, "role": member.role}
+
+
+@app.delete("/api/org/members/{member_id}")
+async def remove_member(member_id: str, person: User = Depends(get_person), db: Session = Depends(get_db)):
+    ws = _org_admin(db, person)
+    member = _other_member(db, ws, member_id)
+    if member.role == "admin" and ws.role != "owner":
+        raise HTTPException(status_code=403, detail="Only the owner can remove an admin.")
+    db.delete(member)
+    db.commit()
+    return {"message": "Removed"}
+
+
+def _own_membership(db, person):
+    ws = orgs.workspace(db, person)
+    org = ws.org or orgs.ensure_org(db, ws.account)
+    member = db.query(orgs.OrgMember).filter(orgs.OrgMember.org_id == org.id, orgs.OrgMember.user_id == person.id).first()
+    return ws, member
+
+
+def _my_alerts_json(db, ws, member) -> dict:
+    tier = get_user_tier(ws.account, db)
+    return {**orgs.prefs_of(member, ws.person), "channels": [c for c in ("email", "sms") if c in send_channels_for_tier(tier)]}
+
+
+@app.get("/api/org/my-alerts")
+async def get_my_alerts(person: User = Depends(get_person), db: Session = Depends(get_db)):
+    """The alerts this person gets on their own phone and email."""
+    return _my_alerts_json(db, *_own_membership(db, person))
+
+
+@app.put("/api/org/my-alerts")
+async def save_my_alerts(body: dict, person: User = Depends(get_person), db: Session = Depends(get_db)):
+    ws, member = _own_membership(db, person)
+    try:
+        orgs.save_prefs(db, member, ws.account, body)
+    except orgs.OrgError as e:
+        db.rollback()
+        raise _org_error(e)
+    return _my_alerts_json(db, ws, member)
+
+
+@app.post("/api/org/my-alerts/test")
+@limiter.limit("5/minute")
+async def test_my_alerts(request: Request, body: dict, person: User = Depends(get_person), db: Session = Depends(get_db)):
+    """Send this person a test on their own phone or email."""
+    ws, member = _own_membership(db, person)
+    prefs = _my_alerts_json(db, ws, member)
+    kind = body.get("channel")
+    if kind not in prefs["channels"]:
+        raise plan_refusal(get_user_tier(ws.account, db), "Your plan does not include that channel.")
+    to = {"email": ("to_email", prefs["email"]), "sms": ("to_phone", prefs["phone"])}[kind]
+    if not to[1]:
+        raise HTTPException(status_code=400, detail="Add your mobile number first.")
+    if not await tracker.send_test_notification(Integration(type=kind, config={to[0]: to[1]})):
+        raise HTTPException(status_code=502, detail="The test didn't go through. Check the address or number.")
+    return {"message": "Test sent"}
+
+
+# ============================================================================
 # NOTIFICATION LOGS
 # ============================================================================
 
@@ -2508,7 +2794,9 @@ async def get_notification_logs(
     pages = max(1, (total + limit - 1) // limit)
     offset = (page - 1) * limit
 
-    logs = query.order_by(NotificationLog.sent_at.desc()).offset(offset).limit(limit).all()
+    # `recipient` is a deferred column: read with the rows, not once for each.
+    logs = query.options(undefer(NotificationLog.recipient)).order_by(
+        NotificationLog.sent_at.desc()).offset(offset).limit(limit).all()
 
     return {
         "logs": [
@@ -2519,6 +2807,7 @@ async def get_notification_logs(
                 "message": log.message,
                 "integration_type": log.integration_type,
                 "status": log.status,
+                "recipient": log.recipient,
                 "sent_at": log.sent_at.isoformat(),
             }
             for log in logs
@@ -2544,6 +2833,7 @@ async def get_notifications_for_website(
     user = db.query(User).filter(User.email == email.lower().strip()).first()
     if not user:
         return []
+    user = orgs.workspace(db, user).account
 
     logs = db.query(NotificationLog).filter(
         NotificationLog.user_id == user.id
@@ -2737,7 +3027,7 @@ async def delete_location(
 
 @app.post("/api/billing/portal")
 async def create_billing_portal(
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_person),
     db: Session = Depends(get_db)
 ):
     """Create a Stripe billing portal session for the current user"""
@@ -2796,7 +3086,7 @@ async def get_app_version():
 
 @app.get("/api/debug/licenses")
 async def debug_licenses(
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_person),
     db: Session = Depends(get_db)
 ):
     """Debug endpoint to see all license data for current user"""
@@ -2990,7 +3280,7 @@ async def generate_license(
     duration_days = body.get("duration_days", LICENSE_DURATION_DAYS)
     activate_immediately = body.get("activate_immediately", False)
 
-    if tier not in ["starter", "premium", "pro", "team-starter", "team-premium", "team-pro", "owner"]:
+    if tier not in ["org", "starter", "premium", "pro", "team-starter", "team-premium", "team-pro", "owner"]:
         raise HTTPException(status_code=400, detail="Invalid tier")
 
     # Generate prefixed license key: FPT-XXXX-XXXX-XXXX-XXXX for teams, FP-XXXX-XXXX-XXXX-XXXX for personal
@@ -3105,6 +3395,7 @@ async def merge_accounts(
     db.query(SavedLocation).filter(SavedLocation.user_id == merge_user.id).update({"user_id": keep_user.id})
 
     # Delete merge_user
+    orgs.forget_user(db, merge_user)
     db.delete(merge_user)
     db.commit()
 
@@ -3370,6 +3661,9 @@ async def delete_user_account(
     db.query(NotificationLog).filter(NotificationLog.user_id == user.id).delete()
     db.query(SavedLocation).filter(SavedLocation.user_id == user.id).delete()
 
+    # Out of any organization; one this account owns goes with it
+    orgs.forget_user(db, user)
+
     # Remove user from any teams they were a member of
     db.query(TeamMember).filter(TeamMember.user_id == user.id).delete()
     db.query(TeamInviteToken).filter(TeamInviteToken.created_by == user.id).delete()
@@ -3513,7 +3807,8 @@ def _find_user_by_phone(phone: str, db: Session):
         cfg = intg.config or {}
         if _phone_norm(cfg.get("to_phone", "")) == norm:
             return db.query(User).filter(User.id == intg.user_id).first()
-    return None
+    # A member's own number: the account they get alerts about.
+    return orgs.account_by_phone(db, norm)
 
 def _find_team_by_phone(phone: str, db: Session):
     """Find the team whose SMS channel matches this phone."""
@@ -3562,6 +3857,7 @@ async def twilio_sms_webhook(request: Request, db: Session = Depends(get_db)):
             if _phone_norm(cfg.get("to_phone", "")) == norm:
                 integration.enabled = False
                 disabled += 1
+        disabled += orgs.stop_texts(db, norm)
         if disabled:
             db.commit()
             logger.info(f"Disabled {disabled} SMS integration(s) for {from_number} via STOP")
@@ -3790,6 +4086,8 @@ async def startup_event():
             # The free plan for feeding became its own capped plan (2026-11-19).
             "UPDATE licenses SET tier = 'feeder' WHERE license_key LIKE 'FP-FEEDER-%' AND tier <> 'feeder'",
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS gs_stats JSON",
+            # Organizations: whose own phone or email an alert went to.
+            "ALTER TABLE notification_logs ADD COLUMN IF NOT EXISTS recipient VARCHAR(120)",
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS gs_feed JSON",
             "ALTER TABLE airport_configs ADD COLUMN IF NOT EXISTS approach_runway_headings JSON",
             "ALTER TABLE airport_configs ADD COLUMN IF NOT EXISTS away_field_alerts BOOLEAN DEFAULT FALSE",

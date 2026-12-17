@@ -56,6 +56,9 @@ class UserResponse(BaseModel):
     license_tier: str
     # "feeder" when the plan is the free one for feeding adsb.lol.
     plan_source: Optional[str] = None
+    # The organization this person works in, and as what: owner, admin, member.
+    org_name: Optional[str] = None
+    org_role: str = "owner"
     created_at: datetime
     activated_at: Optional[datetime] = None
     expires_at: Optional[datetime] = None

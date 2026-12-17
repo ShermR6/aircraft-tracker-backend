@@ -1,0 +1,399 @@
+"""Organizations: several people sharing one FinalPing account.
+
+An organization is its owner's account plus the people invited to it. The
+fleet, field, channels, logs, receiver and plan all still belong to the
+owner's account, under the owner's user id, exactly as before: nothing was
+re-keyed, and the tracker still follows accounts. What is new is who may act
+on an account:
+
+    owner    the account itself. Billing, and who is an admin.
+    admin    changes the fleet, field, channels and members.
+    member   sees everything, changes only their own alerts.
+
+`workspace()` turns the person who signed in into the account they work in.
+main.get_current_user returns that account, so every route that filters on
+current_user.id is scoped to the organization without knowing about it.
+
+An account nobody was invited to has no organization row at all until its
+owner opens the Organization page or sets up alerts of their own.
+
+Everyone (the owner too) can have alerts of their own, sent to their phone
+or email on top of the account's shared channels: see OrgMember.
+"""
+
+import hashlib
+import re
+import secrets
+from datetime import datetime, timedelta
+from types import SimpleNamespace
+from typing import List, Optional
+
+from sqlalchemy.exc import IntegrityError
+
+from alert_rules import _ALERT_TYPE_RE, normalize_alert_type, send_channels_for_tier
+from models import Aircraft, OrgInvite, OrgMember, Organization, User
+from plans import member_limit, plan_tier
+
+INVITE_DAYS = 7
+# An organization can have this many invites out, and send this many in a day:
+# each one is an email to an address somebody typed in.
+MAX_PENDING_INVITES = 50
+MAX_INVITES_PER_DAY = 60
+
+ROLES = ("owner", "admin", "member")
+EMAIL_RE = re.compile(r"^[^\s@<>\"',;]+@[^\s@<>\"',;]+\.[^\s@<>\"',;]+$")
+PHONE_RE = re.compile(r"^\+[1-9]\d{7,14}$")
+
+
+class OrgError(Exception):
+    """A refusal, with the HTTP status and the sentence to show."""
+
+    def __init__(self, status: int, detail: str):
+        super().__init__(detail)
+        self.status, self.detail = status, detail
+
+
+# ── Who is working in which account ──────────────────────────────────────────
+
+def workspace(db, person) -> SimpleNamespace:
+    """The account this person works in and their role there.
+
+    Someone invited to an organization works in it until they leave or are
+    removed; everyone else works in their own account, as its owner."""
+    row = (
+        db.query(OrgMember, Organization)
+        .join(Organization, Organization.id == OrgMember.org_id)
+        .filter(OrgMember.user_id == person.id, OrgMember.role != "owner")
+        .order_by(OrgMember.joined_at, OrgMember.id)
+        .first()
+    )
+    if row:
+        member, org = row
+        account = db.query(User).filter(User.id == org.owner_user_id).first()
+        if account is not None:
+            return SimpleNamespace(person=person, account=account, org=org, role=member.role)
+    return SimpleNamespace(person=person, account=person, org=org_of(db, person), role="owner")
+
+
+def org_of(db, account) -> Optional[Organization]:
+    return db.query(Organization).filter(Organization.owner_user_id == account.id).first()
+
+
+def ensure_org(db, account) -> Organization:
+    """The account's organization, created the first time it is needed."""
+    org = org_of(db, account)
+    if org is None:
+        org = Organization(owner_user_id=account.id)
+        db.add(org)
+        try:
+            db.flush()
+            db.add(OrgMember(org_id=org.id, user_id=account.id, role="owner"))
+            db.commit()
+        except IntegrityError:      # another tab got there first
+            db.rollback()
+            org = org_of(db, account)
+    return org
+
+
+def person_name(user) -> str:
+    return (user.display_name or "").strip() or user.email.split("@")[0]
+
+
+def org_name(org, account) -> str:
+    return (org.name if org else None) or person_name(account)
+
+
+def clean_name(value) -> Optional[str]:
+    """An organization name, or None to go back to the owner's own name. It is
+    put in the subject of invite emails, so it cannot carry a link."""
+    name = " ".join(str(value or "").split())
+    if not name:
+        return None
+    if len(name) > 60:
+        raise OrgError(400, "Keep the name to 60 characters.")
+    if not name.isprintable() or re.search(r"[<>]|://|www\.", name, re.I):
+        raise OrgError(400, "That name can't be used. Use letters, numbers and spaces.")
+    return name
+
+
+def members_of(db, org) -> list:
+    """(OrgMember, User) for everyone in it, the owner first."""
+    rows = (
+        db.query(OrgMember, User).join(User, User.id == OrgMember.user_id)
+        .filter(OrgMember.org_id == org.id)
+        .order_by(OrgMember.joined_at, OrgMember.id).all()
+    )
+    return sorted(rows, key=lambda r: r[0].role != "owner")
+
+
+# ── Invites ──────────────────────────────────────────────────────────────────
+
+def _hash(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def pending_invites(db, org, now: datetime = None) -> list:
+    return (
+        db.query(OrgInvite)
+        .filter(OrgInvite.org_id == org.id, OrgInvite.accepted_at.is_(None),
+                OrgInvite.expires_at > (now or datetime.utcnow()))
+        .order_by(OrgInvite.created_at).all()
+    )
+
+
+def _room_for(db, account, taken: int):
+    tier = plan_tier(db, account)
+    if tier == "free":
+        raise OrgError(402, "no_plan")
+    limit = member_limit(tier)
+    if limit is not None and taken >= limit:
+        raise OrgError(403, f"Your plan covers {limit} people, counting invites not accepted yet.")
+
+
+def _sent_today(db, org, now: datetime) -> int:
+    return db.query(OrgInvite).filter(OrgInvite.org_id == org.id, OrgInvite.sent_at > now - timedelta(days=1)).count()
+
+
+def create_invite(db, ws, email: str, role: str, now: datetime = None):
+    """(invite, token). Only the token's hash is stored, so the link exists
+    only in the email and in this answer."""
+    now = now or datetime.utcnow()
+    email = str(email or "").strip().lower()
+    if len(email) > 255 or not EMAIL_RE.match(email):
+        raise OrgError(400, "Enter one email address.")
+    if role not in ("admin", "member"):
+        raise OrgError(400, "Choose member or admin.")
+    if role == "admin" and ws.role != "owner":
+        raise OrgError(403, "Only the owner can invite an admin.")
+    org = ensure_org(db, ws.account)
+    people = members_of(db, org)
+    if any(u.email == email for _, u in people):
+        raise OrgError(409, "They are already in your organization.")
+    pending = pending_invites(db, org, now)
+    if any(i.email == email for i in pending):
+        raise OrgError(409, "They already have an invite. You can send it again from the list.")
+    _room_for(db, ws.account, len(people) + len(pending))
+    if len(pending) >= MAX_PENDING_INVITES or _sent_today(db, org, now) >= MAX_INVITES_PER_DAY:
+        raise OrgError(429, "That's a lot of invites at once. Try again tomorrow.")
+    # An old, expired invite to the same address has no more use.
+    db.query(OrgInvite).filter(OrgInvite.org_id == org.id, OrgInvite.email == email,
+                               OrgInvite.accepted_at.is_(None)).delete()
+    token = secrets.token_urlsafe(32)
+    invite = OrgInvite(org_id=org.id, email=email, role=role, token_hash=_hash(token), invited_by=ws.person.id,
+                       created_at=now, sent_at=now, expires_at=now + timedelta(days=INVITE_DAYS))
+    db.add(invite)
+    db.commit()
+    return invite, token
+
+
+def renew_invite(db, ws, invite, now: datetime = None) -> str:
+    """A fresh link for an invite; the one sent before stops working."""
+    now = now or datetime.utcnow()
+    if invite.sent_at and now - invite.sent_at < timedelta(minutes=1):
+        raise OrgError(429, "It was sent less than a minute ago.")
+    token = secrets.token_urlsafe(32)
+    invite.token_hash = _hash(token)
+    invite.sent_at = now
+    invite.expires_at = now + timedelta(days=INVITE_DAYS)
+    db.commit()
+    return token
+
+
+def find_invite(db, token: str, now: datetime = None) -> Optional[OrgInvite]:
+    """The live invite this link belongs to, or None."""
+    if not isinstance(token, str) or not 20 <= len(token) <= 100:
+        return None
+    return db.query(OrgInvite).filter(
+        OrgInvite.token_hash == _hash(token), OrgInvite.accepted_at.is_(None),
+        OrgInvite.expires_at > (now or datetime.utcnow()),
+    ).first()
+
+
+def why_not_join(db, person, invite) -> Optional[str]:
+    """What stops this person taking the invite, as a sentence, or None."""
+    if person.email.lower() != invite.email:
+        return f"This invite was sent to {invite.email}. Sign in with that address to accept it."
+    current = workspace(db, person)
+    if current.role != "owner":
+        if current.org.id == invite.org_id:
+            return None
+        return f"You are in {org_name(current.org, current.account)}. Leave it first, under Organization."
+    if current.org is not None:
+        if current.org.id == invite.org_id:
+            return "This is your own organization."
+        if len(members_of(db, current.org)) > 1:
+            return "You own an organization with other people in it. Remove them before joining another."
+    return None
+
+
+def accept_invite(db, person, invite, now: datetime = None) -> Organization:
+    now = now or datetime.utcnow()
+    refusal = why_not_join(db, person, invite)
+    if refusal:
+        raise OrgError(409, refusal)
+    org = db.query(Organization).filter(Organization.id == invite.org_id).first()
+    account = db.query(User).filter(User.id == org.owner_user_id).first()
+    people = members_of(db, org)
+    if any(u.id == person.id for _, u in people):
+        invite.accepted_at = now
+        db.commit()
+        return org
+    try:
+        _room_for(db, account, len(people))
+    except OrgError:
+        raise OrgError(403, f"{org_name(org, account)} has no room for another person on its plan. Ask its owner.")
+    # Claimed in one statement, so a double click cannot use it twice.
+    claimed = db.query(OrgInvite).filter(OrgInvite.id == invite.id, OrgInvite.accepted_at.is_(None)).update(
+        {"accepted_at": now}, synchronize_session=False)
+    if not claimed:
+        db.rollback()
+        raise OrgError(409, "This invite has already been used.")
+    db.add(OrgMember(org_id=org.id, user_id=person.id, role=invite.role, joined_at=now))
+    # Nobody should be able to join an organization its owner has just walked out of.
+    own = org_of(db, person)
+    if own is not None:
+        db.query(OrgInvite).filter(OrgInvite.org_id == own.id, OrgInvite.accepted_at.is_(None)).delete()
+    db.commit()
+    return org
+
+
+def forget_user(db, user) -> None:
+    """Take an account that is being deleted out of every organization. One it
+    owns goes with it: its members are back in their own accounts."""
+    db.query(OrgMember).filter(OrgMember.user_id == user.id).delete()
+    org = org_of(db, user)
+    if org is not None:
+        db.query(OrgInvite).filter(OrgInvite.org_id == org.id).delete()
+        db.query(OrgMember).filter(OrgMember.org_id == org.id).delete()
+        db.delete(org)
+    db.flush()
+
+
+# ── Alerts of one's own ──────────────────────────────────────────────────────
+
+def prefs_of(member, user) -> dict:
+    return {
+        "email": member.alert_email or user.email,
+        "email_on": bool(member.email_on),
+        "phone": member.alert_phone,
+        "sms_on": bool(member.sms_on),
+        "muted": bool(member.muted),
+        "aircraft_ids": member.aircraft_ids,      # None: all of them
+        "off_types": member.off_types or [],
+    }
+
+
+def save_prefs(db, member, account, body: dict) -> None:
+    """Update what `body` mentions and leave the rest."""
+    if "email" in body:
+        email = str(body["email"] or "").strip().lower()
+        if email and (len(email) > 255 or not EMAIL_RE.match(email)):
+            raise OrgError(400, "Enter one email address.")
+        member.alert_email = email or None
+    if "phone" in body:
+        phone = re.sub(r"[\s().-]", "", str(body["phone"] or ""))
+        if phone and not PHONE_RE.match(phone):
+            raise OrgError(400, "Enter the number with its country code, like +19405551234.")
+        member.alert_phone = phone or None
+    for key in ("email_on", "sms_on", "muted"):
+        if key in body:
+            setattr(member, key, body[key] is True)
+    if member.sms_on and not member.alert_phone:
+        if "sms_on" in body and body["sms_on"] is True:
+            raise OrgError(400, "Add your mobile number first.")
+        member.sms_on = False
+    if "aircraft_ids" in body:
+        ids = body["aircraft_ids"]
+        if ids is None:
+            member.aircraft_ids = None
+        elif isinstance(ids, list):
+            own = {str(i) for (i,) in db.query(Aircraft.id).filter(Aircraft.user_id == account.id).all()}
+            member.aircraft_ids = [i for i in dict.fromkeys(str(x) for x in ids) if i in own]
+        else:
+            raise OrgError(400, "Choose aircraft from the list.")
+    if "off_types" in body:
+        types = body["off_types"] if isinstance(body["off_types"], list) else []
+        kept = [normalize_alert_type(t) for t in types if isinstance(t, str) and _ALERT_TYPE_RE.match(t)]
+        member.off_types = list(dict.fromkeys(kept))[:40] or None
+    db.commit()
+
+
+def _address(kind: str, config: dict) -> str:
+    """Where a message goes, in one spelling, to spot the same place twice."""
+    config = config or {}
+    if kind == "sms":
+        return "sms:" + re.sub(r"[^\d+]", "", str(config.get("to_phone") or ""))
+    if kind == "email":
+        return "email:" + str(config.get("to_email") or "").strip().lower()
+    return ""
+
+
+def load_people(db, account_id, tier: str) -> SimpleNamespace:
+    """Everyone with alerts of their own in this account's organization, read
+    once per batch of alerts. Whatever goes wrong here, the shared channels
+    must still be sent, so it answers "nobody" instead of raising."""
+    nobody = SimpleNamespace(members=[], ids={}, channels=())
+    try:
+        channels = [c for c in send_channels_for_tier(tier) if c in ("email", "sms")]
+        if not channels:
+            return nobody
+        org = db.query(Organization).filter(Organization.owner_user_id == account_id).first()
+        if org is None:
+            return nobody
+        members = members_of(db, org)
+        # A plan that dropped to a smaller one alerts as many people as it covers.
+        limit = member_limit(tier)
+        members = [(m, u) for m, u in members[:limit] if not m.muted and (m.email_on or m.sms_on)]
+        if not members:
+            return nobody
+        ids = {a.tail_number: str(a.id) for a in db.query(Aircraft).filter(
+            Aircraft.user_id == account_id, Aircraft.active == True).all()}  # noqa: E712
+        return SimpleNamespace(members=members, ids=ids, channels=channels)
+    except Exception as e:
+        print(f"Members' own alerts not read: {type(e).__name__}: {e}")
+        db.rollback()
+        return nobody
+
+
+def targets(people, tail: str, alert_type: str, shared=()) -> List[SimpleNamespace]:
+    """Who gets this alert on a phone or address of their own. Shaped like an
+    Integration (type, config), so the same senders take it. `shared` is the
+    channels it already went to: nobody is told twice in the same place."""
+    kind_of = normalize_alert_type(alert_type)
+    aircraft_id = people.ids.get(tail)
+    told = {_address(i.type, i.config) for i in shared}
+    out = []
+    for member, user in people.members:
+        if member.aircraft_ids is not None and aircraft_id not in member.aircraft_ids:
+            continue
+        if kind_of in (member.off_types or []):
+            continue
+        ways = []
+        if member.email_on:
+            ways.append(("email", {"to_email": member.alert_email or user.email}))
+        if member.sms_on and member.alert_phone:
+            ways.append(("sms", {"to_phone": member.alert_phone}))
+        for kind, config in ways:
+            where = _address(kind, config)
+            if kind not in people.channels or where in told:
+                continue
+            told.add(where)
+            out.append(SimpleNamespace(type=kind, config=config, name=person_name(user)))
+    return out
+
+
+def stop_texts(db, norm_phone: str) -> int:
+    """STOP was texted from this number: no more texts to it."""
+    return db.query(OrgMember).filter(
+        OrgMember.alert_phone == norm_phone, OrgMember.sms_on == True,  # noqa: E712
+    ).update({"sms_on": False}, synchronize_session=False)
+
+
+def account_by_phone(db, norm_phone: str):
+    """The account a member's own number gets alerts about."""
+    row = (
+        db.query(Organization).join(OrgMember, OrgMember.org_id == Organization.id)
+        .filter(OrgMember.alert_phone == norm_phone, OrgMember.sms_on == True)  # noqa: E712
+        .first()
+    )
+    return db.query(User).filter(User.id == row.owner_user_id).first() if row else None
