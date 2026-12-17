@@ -201,6 +201,27 @@ def test_the_owners_lapsed_plan_stops_the_member_and_theirs_does_not():
     assert call(CFI, "POST", "/api/org/leave").status_code == 200      # never stuck in it
 
 
+def test_a_lapsed_plan_does_not_stop_anyone_signing_in(monkeypatch):
+    """Or they could not take an invite, or leave. The plan is checked per route."""
+    import aiohttp
+
+    class Answer:
+        status = 200
+        async def json(self): return {"valid": True, "name": None}
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
+
+    class Session(Answer):
+        def post(self, *a, **k): return Answer()
+    monkeypatch.setattr(aiohttp, "ClientSession", Session)
+    api._give_plan("org", expires_at=datetime.utcnow() - timedelta(days=30))
+    res = client.post("/api/auth/google-desktop", json={"email": "pilot@example.com", "token": "x"},
+                      headers={"x-internal-secret": main.WEBHOOK_INTERNAL_SECRET})
+    assert res.status_code == 200 and res.json()["license_tier"] == "free"
+    res = call(OWNER, "GET", "/api/aircraft")
+    assert res.status_code == 401 and res.json()["detail"] == "license_expired"
+
+
 # ── invites ──────────────────────────────────────────────────────────────────
 
 def test_an_invite_is_for_one_address_once():

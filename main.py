@@ -746,16 +746,13 @@ async def google_desktop_login(
     # Without this, signing in with Google never picked up a plan at all.
     await refresh_entitlement(db, user, await entitlement_without_holding_db(db, email))
 
-    # In someone else's organization, it is that account's plan that counts.
+    # In someone else's organization, it is that account's plan that counts. A
+    # lapsed one is no reason to refuse the session: every route checks the plan
+    # itself, and this person may be here to take an invite or leave.
     account = orgs.workspace(db, user).account
-    license = db.query(License).filter(License.id == account.license_id).first() if account.license_id else None
-    tier = "free"
-    expires_at = None
-    if license:
-        if license.status == "expired" or (license.expires_at and license.expires_at + LICENSE_GRACE_PERIOD < datetime.utcnow()):
-            raise HTTPException(status_code=401, detail="license_expired")
-        tier = license.tier
-        expires_at = license.expires_at
+    license = live_license(db, account)
+    tier = license.tier if license else "free"
+    expires_at = license.expires_at if license else None
 
     access_token = create_access_token(str(user.id))
     return TokenResponse(
