@@ -14,6 +14,7 @@ from sqlalchemy import func, text
 from sqlalchemy.exc import OperationalError
 from fastapi.responses import JSONResponse
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 from pydantic import BaseModel
 import jwt
 import os
@@ -2494,10 +2495,12 @@ async def get_org(person: User = Depends(get_person), db: Session = Depends(get_
     ws = orgs.workspace(db, person)
     org = ws.org or orgs.ensure_org(db, ws.account)
     invites = orgs.pending_invites(db, org) if ws.role != "member" else []
+    now = datetime.utcnow()
     return {
         "name": orgs.org_name(org, ws.account),
         "role": ws.role,
         "member_limit": member_limit(get_user_tier(ws.account, db)),
+        "duty_only": bool(org.duty_only),
         "members": [
             {
                 "id": str(m.id),
@@ -2509,6 +2512,7 @@ async def get_org(person: User = Depends(get_person), db: Session = Depends(get_
                 "email_on": m.email_on and not m.muted,
                 "sms_on": m.sms_on and not m.muted,
                 "joined_at": m.joined_at.isoformat() if m.joined_at else None,
+                "on_duty_until": m.on_duty_until.isoformat() if orgs.on_duty(m, now) else None,
             }
             for m, u in orgs.members_of(db, org)
         ],
@@ -2517,16 +2521,64 @@ async def get_org(person: User = Depends(get_person), db: Session = Depends(get_
 
 
 @app.put("/api/org")
-async def rename_org(body: dict, person: User = Depends(get_person), db: Session = Depends(get_db)):
+async def change_org(body: dict, person: User = Depends(get_person), db: Session = Depends(get_db)):
+    """Rename it, or choose whether people's own alerts go only to whoever is
+    on duty. Changes only what `body` mentions."""
     ws = _org_admin(db, person)
+    org = orgs.ensure_org(db, ws.account)
+    if "name" in body:
+        try:
+            org.name = orgs.clean_name(body.get("name"))
+        except orgs.OrgError as e:
+            raise _org_error(e)
+    if "duty_only" in body:
+        org.duty_only = body["duty_only"] is True
+    db.commit()
+    return {"name": orgs.org_name(org, ws.account), "duty_only": bool(org.duty_only)}
+
+
+@app.put("/api/org/my-duty")
+async def set_my_duty(body: dict, person: User = Depends(get_person), db: Session = Depends(get_db)):
+    """Go on or off duty. On duty ends by itself after orgs.DUTY_HOURS."""
+    _, member = _own_membership(db, person)
+    orgs.set_duty(db, member, body.get("on") is True)
+    return {"on_duty_until": member.on_duty_until.isoformat() if member.on_duty_until else None}
+
+
+def _claim_json(c, aircraft, who, person) -> dict:
+    return {"id": str(c.id), "aircraft_id": str(aircraft.id), "tail_number": aircraft.tail_number,
+            "by": orgs.person_name(who), "yours": who.id == person.id,
+            "claimed_at": c.claimed_at.isoformat(), "expires_at": c.expires_at.isoformat()}
+
+
+@app.get("/api/org/claims")
+async def get_claims(person: User = Depends(get_person), db: Session = Depends(get_db)):
+    """Who has claimed which aircraft, for everyone in the organization.
+    `people`: how many share the account, since claiming means nothing alone."""
+    ws = orgs.workspace(db, person)
+    return {"claims": [_claim_json(c, a, u, person) for c, a, u in orgs.live_claims(db, ws.account.id)],
+            "people": len(orgs.members_of(db, ws.org)) if ws.org else 1}
+
+
+@app.post("/api/org/claims")
+async def claim_aircraft(body: dict, person: User = Depends(get_person), db: Session = Depends(get_db)):
+    """Claim an aircraft: anyone in the organization, members too."""
+    ws = orgs.workspace(db, person)
     try:
-        name = orgs.clean_name(body.get("name"))
+        c = orgs.claim(db, ws, aircraft_id=body.get("aircraft_id"))
     except orgs.OrgError as e:
         raise _org_error(e)
-    org = orgs.ensure_org(db, ws.account)
-    org.name = name
-    db.commit()
-    return {"name": orgs.org_name(org, ws.account)}
+    aircraft = db.query(Aircraft).filter(Aircraft.id == c.aircraft_id).first()
+    return _claim_json(c, aircraft, person, person)
+
+
+@app.delete("/api/org/claims/{claim_id}")
+async def release_claim(claim_id: str, person: User = Depends(get_person), db: Session = Depends(get_db)):
+    try:
+        orgs.release(db, orgs.workspace(db, person), claim_id)
+    except orgs.OrgError as e:
+        raise _org_error(e)
+    return {"message": "Released"}
 
 
 @app.post("/api/org/invites")
@@ -2792,8 +2844,9 @@ async def get_notification_logs(
     offset = (page - 1) * limit
 
     # `recipient` is a deferred column: read with the rows, not once for each.
-    logs = query.options(undefer(NotificationLog.recipient)).order_by(
-        NotificationLog.sent_at.desc()).offset(offset).limit(limit).all()
+    logs = query.options(
+        undefer(NotificationLog.recipient), undefer(NotificationLog.acked_at), undefer(NotificationLog.acked_by),
+    ).order_by(NotificationLog.sent_at.desc()).offset(offset).limit(limit).all()
 
     return {
         "logs": [
@@ -2806,6 +2859,8 @@ async def get_notification_logs(
                 "status": log.status,
                 "recipient": log.recipient,
                 "sent_at": log.sent_at.isoformat(),
+                "acked_at": log.acked_at.isoformat() if log.acked_at else None,
+                "acked_by": log.acked_by,
             }
             for log in logs
         ],
@@ -3820,15 +3875,119 @@ def _find_team_by_phone(phone: str, db: Session):
 
 SMS_HELP = (
     "FinalPing commands:\n"
-    "STATUS — aircraft summary\n"
-    "CLAIM [tail] — claim aircraft\n"
-    "UNCLAIM — release your claim\n"
-    "DUTY ON/OFF — toggle duty status\n"
-    "WHOSON — see who is on duty\n"
-    "ARRIVALS — upcoming expected arrivals\n"
-    "ACK — acknowledge last alert\n"
-    "HELP — show this message"
+    "STATUS: your aircraft now\n"
+    "ACK: answer the last alert\n"
+    "CLAIM: say you've got the last alert's aircraft (or CLAIM N123AB)\n"
+    "UNCLAIM: let go of your claims\n"
+    "DUTY ON / DUTY OFF\n"
+    "WHOSON: who is on duty\n"
+    "STOP: no more texts"
 )
+# ACK and a bare CLAIM are about the latest alert this recent.
+SMS_ANSWER_WINDOW = timedelta(hours=6)
+
+
+def _sms_sender(from_number: str, db: Session):
+    """Who texted, and the account they work in: a person's own number from
+    Organization, or the number on one of an account's shared text channels."""
+    norm = _phone_norm(from_number)
+    found = orgs.member_by_phone(db, norm)
+    if found:
+        member, person, account = found
+        ws = orgs.workspace(db, person)
+        return SimpleNamespace(person=person, account=account, org=ws.org, role=ws.role, member=member)
+    for intg in db.query(Integration).filter(Integration.type == "sms", Integration.enabled == True).all():  # noqa: E712
+        if _phone_norm((intg.config or {}).get("to_phone", "")) == norm:
+            account = db.query(User).filter(User.id == intg.user_id).first()
+            if account is not None:
+                return SimpleNamespace(person=account, account=account, org=orgs.org_of(db, account), role="owner", member=None)
+    return None
+
+
+def _last_alert(db: Session, account, now: datetime):
+    from models import NotificationLog
+    return (
+        db.query(NotificationLog).options(undefer(NotificationLog.acked_at), undefer(NotificationLog.acked_by))
+        .filter(NotificationLog.user_id == account.id, NotificationLog.sent_at > now - SMS_ANSWER_WINDOW)
+        .order_by(NotificationLog.sent_at.desc()).first()
+    )
+
+
+def _ack(db: Session, account, name: str, now: datetime) -> str:
+    """Mark the latest alert answered, on every channel it went to. Its
+    delivery status is left as it was."""
+    from models import NotificationLog
+    last = _last_alert(db, account, now)
+    if last is None:
+        return "No recent alerts to acknowledge."
+    what = f"{last.aircraft_tail} {last.alert_type}"
+    if last.acked_at is not None:
+        return f"{what} was already acknowledged by {last.acked_by or 'someone'}."
+    db.query(NotificationLog).filter(
+        NotificationLog.user_id == account.id,
+        NotificationLog.aircraft_tail == last.aircraft_tail,
+        NotificationLog.alert_type == last.alert_type,
+        NotificationLog.sent_at.between(last.sent_at - timedelta(minutes=2), last.sent_at + timedelta(minutes=2)),
+        NotificationLog.acked_at.is_(None),
+    ).update({"acked_at": now, "acked_by": name[:120]}, synchronize_session=False)
+    db.commit()
+    return f"Acknowledged: {what}."
+
+
+async def _sms_status(key: str) -> str:
+    live = await tracker.get_live_aircraft(key) or []
+    if not live:
+        return "No aircraft tracked right now."
+    lines = [f"{a.get('tail_number','?')} {a.get('status','?')} {a.get('distance_nm',0):.1f}nm" for a in live[:5]]
+    return "Your aircraft:\n" + "\n".join(lines)
+
+
+async def _org_sms_command(raw_body: str, s, db: Session):
+    """A command texted by someone in an account (see SMS_HELP)."""
+    parts = raw_body.split()
+    cmd = parts[0].upper() if parts else ""
+    args = parts[1:]
+    now = datetime.utcnow()
+
+    if cmd == "HELP":
+        return _twiml_reply(SMS_HELP)
+    if cmd == "STATUS":
+        return _twiml_reply(await _sms_status(str(s.account.id)))
+    if cmd == "ACK":
+        return _twiml_reply(_ack(db, s.account, orgs.person_name(s.person), now))
+    if cmd == "CLAIM":
+        tail = args[0] if args else None
+        if tail is None:
+            last = _last_alert(db, s.account, now)
+            if last is None:
+                return _twiml_reply("Reply CLAIM and the tail number, like CLAIM N123AB.")
+            tail = last.aircraft_tail
+        try:
+            orgs.claim(db, s, tail=tail, now=now)
+        except orgs.OrgError as e:
+            return _twiml_reply(e.detail)
+        return _twiml_reply(f"You've claimed {tail.upper()} for {orgs.CLAIM_HOURS} hours. Reply UNCLAIM to let it go.")
+    if cmd == "UNCLAIM":
+        n = orgs.release_mine(db, s, now)
+        return _twiml_reply(f"Released {n} claim{'s' if n != 1 else ''}." if n else "You have no claims open.")
+    if cmd == "DUTY":
+        toggle = args[0].upper() if args else ""
+        if toggle not in ("ON", "OFF"):
+            return _twiml_reply("Reply DUTY ON or DUTY OFF.")
+        member = s.member
+        if member is None:
+            org = s.org or orgs.ensure_org(db, s.account)
+            member = db.query(orgs.OrgMember).filter(orgs.OrgMember.org_id == org.id, orgs.OrgMember.user_id == s.person.id).first()
+        if member is None:
+            return _twiml_reply("Can't find you in an organization.")
+        orgs.set_duty(db, member, toggle == "ON", now)
+        return _twiml_reply(f"You're on duty for the next {orgs.DUTY_HOURS} hours. Reply DUTY OFF when you finish."
+                            if toggle == "ON" else "You're off duty.")
+    if cmd == "WHOSON":
+        org = s.org or orgs.org_of(db, s.account)
+        names = orgs.on_duty_names(db, org, now) if org else []
+        return _twiml_reply("On duty: " + ", ".join(names) if names else "Nobody is on duty right now.")
+    return _twiml_reply(f"Unknown command '{cmd}'. Reply HELP for commands.")
 
 @app.post("/api/webhooks/twilio/sms")
 async def twilio_sms_webhook(request: Request, db: Session = Depends(get_db)):
@@ -3860,7 +4019,11 @@ async def twilio_sms_webhook(request: Request, db: Session = Depends(get_db)):
             logger.info(f"Disabled {disabled} SMS integration(s) for {from_number} via STOP")
         return _twiml_empty()
 
-    # Identify sender
+    sender = _sms_sender(from_number, db)
+    if sender is not None:
+        return await _org_sms_command(raw_body, sender, db)
+
+    # Below: the retired Teams app's channels only.
     user = _find_user_by_phone(from_number, db)
     team, team_channel = _find_team_by_phone(from_number, db)
 
@@ -4022,6 +4185,21 @@ async def startup_event():
             conn.commit()
     except Exception as e:
         logger.warning("SDR range migration skipped: %s", e)
+
+    # Organizations: on duty, and who answered an alert. Before the tracker
+    # starts, because it reads these with every batch of alerts.
+    try:
+        with engine.connect() as conn:
+            for sql in (
+                "ALTER TABLE organizations ADD COLUMN IF NOT EXISTS duty_only BOOLEAN NOT NULL DEFAULT FALSE",
+                "ALTER TABLE org_members ADD COLUMN IF NOT EXISTS on_duty_until TIMESTAMP",
+                "ALTER TABLE notification_logs ADD COLUMN IF NOT EXISTS acked_at TIMESTAMP",
+                "ALTER TABLE notification_logs ADD COLUMN IF NOT EXISTS acked_by VARCHAR(120)",
+            ):
+                conn.execute(text(sql))
+            conn.commit()
+    except Exception as e:
+        logger.warning("Organization duty/ack migration skipped: %s", e)
 
     # Recorded flights still in progress, for replay.
     try:
