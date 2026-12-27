@@ -565,6 +565,24 @@ def test_a_number_given_by_two_accounts_answers_for_neither():
     assert main._sms_sender("+19405551234", db) == main.SMS_AMBIGUOUS
 
 
+def test_a_number_and_another_accounts_shared_channel_answer_for_neither():
+    join()
+    prefs(phone="+19405551234")
+    third = new_user("third@example.com")
+    db.add(main.Integration(id=uuid.uuid4(), user_id=third, type="sms", config={"to_phone": "+19405551234"}, enabled=True))
+    db.commit()
+    assert main._sms_sender("+19405551234", db) == main.SMS_AMBIGUOUS
+
+
+def test_two_people_with_one_number_are_nobody_in_particular():
+    fleet()
+    join()
+    prefs(phone="+19405551234")
+    prefs(OWNER, phone="+19405551234")
+    assert main._sms_sender("+19405551234", db).person is None
+    assert "shared number" in text("+19405551234", "CLAIM N100FP")
+
+
 def test_names_in_alerts_cannot_ping_or_format(monkeypatch):
     messages = []
 
@@ -581,7 +599,7 @@ def test_names_in_alerts_cannot_ping_or_format(monkeypatch):
     fire()
     tail = messages[0].rsplit("(claimed by ", 1)[1]
     assert not any(x in tail for x in ("@", "<", ">", "*", "www."))
-    assert tail.startswith("everyone bSam/b see evil.example")
+    assert tail.startswith("everyone bSamb see wwwevilexample")
     db.get(User, CFI).display_name = "@@@"
     db.commit()
     fire()
