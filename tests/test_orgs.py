@@ -628,3 +628,28 @@ def test_someone_who_left_cannot_text_commands():
     call(CFI, "POST", "/api/org/leave")
     sender = main._sms_sender("+19405551234", db)
     assert sender is None or sender.account.id != OWNER
+
+
+def test_startup_never_shadows_the_sql_text_helper():
+    # A second `from sqlalchemy import text` inside startup_event made `text` a
+    # local name there, and every migration before it failed (2026-12-26): the
+    # new columns were never added and every signed-in request broke.
+    assert "text" not in main.startup_event.__code__.co_varnames
+
+
+def test_the_organization_still_works_without_the_duty_columns():
+    # The columns are deferred: only reading them can fail, not every query.
+    from sqlalchemy import event
+    join()
+    seen = []
+
+    def spy(conn, cursor, statement, *rest):
+        seen.append(statement)
+    event.listen(api._engine, "before_cursor_execute", spy)
+    try:
+        assert call(CFI, "GET", "/api/user/me").status_code == 200
+        assert call(CFI, "GET", "/api/aircraft").status_code == 200
+    finally:
+        event.remove(api._engine, "before_cursor_execute", spy)
+    assert any("org_members" in q for q in seen)
+    assert not any("on_duty_until" in q or "duty_only" in q for q in seen)

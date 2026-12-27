@@ -4220,6 +4220,9 @@ async def startup_event():
     # starts, because it reads these with every batch of alerts.
     try:
         with engine.connect() as conn:
+            # The old deploy is still serving while this one starts: never queue
+            # behind its locks and stall everything that reads these tables.
+            conn.execute(text("SET lock_timeout = '5s'"))
             for sql in (
                 "ALTER TABLE organizations ADD COLUMN IF NOT EXISTS duty_only BOOLEAN NOT NULL DEFAULT FALSE",
                 "ALTER TABLE org_members ADD COLUMN IF NOT EXISTS on_duty_until TIMESTAMP",
@@ -4257,7 +4260,9 @@ async def startup_event():
     # Load all existing users into the tracker
     db = SessionLocal()
     try:
-        from sqlalchemy import text
+        # `text` is the module's import. Importing it again here made it a
+        # local name for all of startup_event, so every migration above this
+        # line failed with "cannot access local variable 'text'" (2026-12-26).
 
         # Schema migrations — ADD COLUMN IF NOT EXISTS is idempotent on PostgreSQL
         migrations = [

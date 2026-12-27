@@ -296,7 +296,9 @@ class Organization(Base):
     name = Column(String(60), nullable=True)          # None: the owner's own name
     created_at = Column(DateTime, default=datetime.utcnow)
     # Alerts of people's own go only to whoever is on duty.
-    duty_only = Column(Boolean, nullable=False, default=False)
+    # Deferred: read only where it is used, so a migration that did not run
+    # breaks that feature, not every query that touches organizations.
+    duty_only = deferred(Column(Boolean, nullable=False, default=False))
 
 
 class OrgMember(Base):
@@ -318,7 +320,7 @@ class OrgMember(Base):
     muted = Column(Boolean, nullable=False, default=False)
     aircraft_ids = Column(JSON(none_as_null=True), nullable=True)  # None: every aircraft
     off_types = Column(JSON(none_as_null=True), nullable=True)     # alert types not wanted: ["10nm", "takeoff"]
-    on_duty_until = Column(DateTime, nullable=True)  # on duty while this is in the future
+    on_duty_until = deferred(Column(DateTime, nullable=True))  # on duty while this is in the future (deferred: see duty_only)
 
 
 class OrgClaim(Base):
