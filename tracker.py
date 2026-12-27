@@ -1368,13 +1368,6 @@ class CloudAircraftTracker:
                 ]
                 # Members' own phones and addresses, on top of the shared channels.
                 people = orgs.load_people(db, user.id, tier) if user else None
-                # Say who has claimed an aircraft. Never a reason not to send.
-                try:
-                    claimed = orgs.claimed_by_tail(db, user.id) if user else {}
-                except Exception as e:
-                    print(f"Claims not read: {type(e).__name__}: {e}")
-                    db.rollback()
-                    claimed = {}
                 for notification in notifications:
                     tracker = self.user_trackers.get(user_id)
                     if tracker:
@@ -1382,8 +1375,6 @@ class CloudAircraftTracker:
                     alert_type = notification['type']
                     template = alert_settings.get(alert_type, self.get_default_template(alert_type))
                     message = self.format_message(template, notification)
-                    if notification['tail'] in claimed:
-                        message += f" (claimed by {claimed[notification['tail']]})"
                     shared = routed_integrations(integrations, routing, alert_type)
                     for integration in shared:
                         # Texts cost money per message: each account has a monthly allowance.

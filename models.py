@@ -282,9 +282,6 @@ class NotificationLog(Base):
     sent_at = Column(DateTime, default=datetime.utcnow)
     # Whose own phone or email it went to. None: one of the shared channels.
     recipient = deferred(Column(String(120), nullable=True))
-    # Who answered the alert (texted ACK) and when. The delivery status stays.
-    acked_at = deferred(Column(DateTime, nullable=True))
-    acked_by = deferred(Column(String(120), nullable=True))
 
 
 class Organization(Base):
@@ -295,8 +292,6 @@ class Organization(Base):
     owner_user_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, unique=True)
     name = Column(String(60), nullable=True)          # None: the owner's own name
     created_at = Column(DateTime, default=datetime.utcnow)
-    # Alerts of people's own go only to whoever is on duty.
-    duty_only = Column(Boolean, nullable=False, default=False)
 
 
 class OrgMember(Base):
@@ -318,21 +313,6 @@ class OrgMember(Base):
     muted = Column(Boolean, nullable=False, default=False)
     aircraft_ids = Column(JSON(none_as_null=True), nullable=True)  # None: every aircraft
     off_types = Column(JSON(none_as_null=True), nullable=True)     # alert types not wanted: ["10nm", "takeoff"]
-    on_duty_until = Column(DateTime, nullable=True)  # on duty while this is in the future
-
-
-class OrgClaim(Base):
-    """Someone in an organization saying "I've got this one" about an aircraft.
-    One open claim per aircraft; it ends when released or when it runs out."""
-    __tablename__ = "org_claims"
-
-    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    account_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
-    aircraft_id = Column(UUID(as_uuid=True), ForeignKey("aircraft.id", ondelete="CASCADE"), nullable=False, index=True)
-    claimed_by = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
-    claimed_at = Column(DateTime, default=datetime.utcnow)
-    expires_at = Column(DateTime, nullable=False)
-    released_at = Column(DateTime, nullable=True)
 
 
 class OrgInvite(Base):
