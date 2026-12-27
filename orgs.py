@@ -106,11 +106,11 @@ def person_name(user) -> str:
 
 # A name put in an alert goes to Discord, Slack, email and texts: nothing in it
 # may ping a whole channel, format the message or work as a link. So only
-# letters, digits, spaces, apostrophes, hyphens and periods are kept, and a
-# period with a letter or digit after it ("evil.example") is dropped.
+# letters, digits, spaces, apostrophes and hyphens are kept. No periods at
+# all: any run of them between words can make a domain ("evil..example").
 def message_name(user) -> str:
-    kept = "".join(c for c in person_name(user) if c.isprintable() and (c.isalnum() or c in " '-."))
-    name = " ".join(re.sub(r"\.(?=\w)", "", kept).split())[:40].strip()
+    kept = "".join(c for c in person_name(user) if c.isprintable() and (c.isalnum() or c in " '-"))
+    name = " ".join(kept.split())[:40].strip()
     return name or "a member"
 
 
