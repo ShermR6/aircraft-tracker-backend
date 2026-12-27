@@ -24,6 +24,7 @@ or email on top of the account's shared channels: see OrgMember.
 import hashlib
 import re
 import secrets
+import uuid
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from typing import List, Optional
@@ -31,10 +32,14 @@ from typing import List, Optional
 from sqlalchemy.exc import IntegrityError
 
 from alert_rules import _ALERT_TYPE_RE, normalize_alert_type, send_channels_for_tier
-from models import Aircraft, OrgInvite, OrgMember, Organization, User
+from models import Aircraft, OrgClaim, OrgInvite, OrgMember, Organization, User
 from plans import member_limit, plan_tier
 
 INVITE_DAYS = 7
+# On duty ends by itself, so nobody stays on duty for days after forgetting.
+DUTY_HOURS = 12
+# A claim covers one arrival or departure, not the whole day.
+CLAIM_HOURS = 3
 # An organization can have this many invites out, and send this many in a day:
 # each one is an email to an address somebody typed in.
 MAX_PENDING_INVITES = 50
@@ -344,6 +349,9 @@ def load_people(db, account_id, tier: str) -> SimpleNamespace:
         # A plan that dropped to a smaller one alerts as many people as it covers.
         limit = member_limit(tier)
         members = [(m, u) for m, u in members[:limit] if not m.muted and (m.email_on or m.sms_on)]
+        if org.duty_only:
+            now = datetime.utcnow()
+            members = [(m, u) for m, u in members if on_duty(m, now)]
         if not members:
             return nobody
         ids = {a.tail_number: str(a.id) for a in db.query(Aircraft).filter(
@@ -397,3 +405,113 @@ def account_by_phone(db, norm_phone: str):
         .first()
     )
     return db.query(User).filter(User.id == row.owner_user_id).first() if row else None
+
+
+def member_by_phone(db, norm_phone: str):
+    """(OrgMember, person, account) for the person whose own number this is,
+    or None. Used for the commands texted back, so texts need not be on."""
+    if not norm_phone:
+        return None
+    for member in db.query(OrgMember).filter(OrgMember.alert_phone == norm_phone).order_by(OrgMember.joined_at).all():
+        org = db.query(Organization).filter(Organization.id == member.org_id).first()
+        person = db.query(User).filter(User.id == member.user_id).first()
+        if org is None or person is None:
+            continue
+        # Only the organization they work in now: someone who left keeps no say.
+        ws = workspace(db, person)
+        if ws.org is not None and ws.org.id == org.id:
+            return member, person, ws.account
+    return None
+
+
+# ── On duty ──────────────────────────────────────────────────────────────────
+
+def on_duty(member, now: datetime = None) -> bool:
+    until = member.on_duty_until
+    return until is not None and until > (now or datetime.utcnow())
+
+
+def set_duty(db, member, on: bool, now: datetime = None) -> None:
+    now = now or datetime.utcnow()
+    member.on_duty_until = now + timedelta(hours=DUTY_HOURS) if on else None
+    db.commit()
+
+
+def on_duty_names(db, org, now: datetime = None) -> list:
+    now = now or datetime.utcnow()
+    return [person_name(u) for m, u in members_of(db, org) if on_duty(m, now)]
+
+
+# ── Claims ───────────────────────────────────────────────────────────────────
+
+def live_claims(db, account_id, now: datetime = None) -> list:
+    """(OrgClaim, Aircraft, claimant) for every claim still open in this account."""
+    now = now or datetime.utcnow()
+    return (
+        db.query(OrgClaim, Aircraft, User)
+        .join(Aircraft, Aircraft.id == OrgClaim.aircraft_id)
+        .join(User, User.id == OrgClaim.claimed_by)
+        .filter(OrgClaim.account_id == account_id, OrgClaim.released_at.is_(None), OrgClaim.expires_at > now)
+        .order_by(OrgClaim.claimed_at).all()
+    )
+
+
+def claimed_by_tail(db, account_id, now: datetime = None) -> dict:
+    """{tail: who claimed it}, to say so in the alerts."""
+    return {a.tail_number: person_name(u) for _, a, u in live_claims(db, account_id, now)}
+
+
+def _aircraft(db, account, aircraft_id=None, tail=None):
+    q = db.query(Aircraft).filter(Aircraft.user_id == account.id, Aircraft.active == True)  # noqa: E712
+    if tail is not None:
+        return q.filter(Aircraft.tail_number == str(tail).strip().upper()).first()
+    try:
+        wanted = aircraft_id if isinstance(aircraft_id, uuid.UUID) else uuid.UUID(str(aircraft_id))
+    except ValueError:
+        return None
+    return q.filter(Aircraft.id == wanted).first()
+
+
+def claim(db, ws, aircraft_id=None, tail=None, now: datetime = None) -> OrgClaim:
+    """This person claims an aircraft. Claiming one they already have starts
+    its time again; one somebody else has is refused, so two people never
+    both think it is theirs."""
+    now = now or datetime.utcnow()
+    aircraft = _aircraft(db, ws.account, aircraft_id, tail)
+    if aircraft is None:
+        raise OrgError(404, f"{str(tail).upper()} isn't one of your aircraft." if tail else "That aircraft isn't tracked any more.")
+    for c, _, who in live_claims(db, ws.account.id, now):
+        if c.aircraft_id != aircraft.id:
+            continue
+        if who.id != ws.person.id:
+            raise OrgError(409, f"{aircraft.tail_number} is already claimed by {person_name(who)}.")
+        c.expires_at = now + timedelta(hours=CLAIM_HOURS)
+        db.commit()
+        return c
+    c = OrgClaim(account_id=ws.account.id, aircraft_id=aircraft.id, claimed_by=ws.person.id,
+                 claimed_at=now, expires_at=now + timedelta(hours=CLAIM_HOURS))
+    db.add(c)
+    db.commit()
+    return c
+
+
+def release(db, ws, claim_id, now: datetime = None) -> None:
+    """End a claim: your own, or anyone's if you are an admin."""
+    now = now or datetime.utcnow()
+    for c, _, who in live_claims(db, ws.account.id, now):
+        if str(c.id) == str(claim_id):
+            if who.id != ws.person.id and ws.role == "member":
+                raise OrgError(403, "Only an admin can release someone else's claim.")
+            c.released_at = now
+            db.commit()
+            return
+    raise OrgError(404, "That claim has already ended.")
+
+
+def release_mine(db, ws, now: datetime = None) -> int:
+    now = now or datetime.utcnow()
+    mine = [c for c, _, who in live_claims(db, ws.account.id, now) if who.id == ws.person.id]
+    for c in mine:
+        c.released_at = now
+    db.commit()
+    return len(mine)
