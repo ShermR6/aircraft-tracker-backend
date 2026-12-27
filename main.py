@@ -2456,7 +2456,10 @@ async def update_integration(
     ).first()
     if not integration:
         raise HTTPException(status_code=404, detail="Integration not found")
-    integration.config = integration_data.get("config", integration.config)
+    config = integration_data.get("config", integration.config)
+    if not isinstance(config, dict):
+        raise HTTPException(status_code=400, detail="config must be an object")
+    integration.config = config
     integration.enabled = integration_data.get("enabled", integration.enabled)
     db.commit()
     db.refresh(integration)
@@ -3848,16 +3851,22 @@ def _verify_twilio_signature(request: Request, form) -> bool:
     expected = base64.b64encode(digest).decode("utf-8")
     return hmac.compare_digest(expected, signature)
 
-def _phone_norm(p: str) -> str:
-    return "".join(c for c in p if c.isdigit() or c == "+")
+def _phone_norm(p) -> str:
+    return "".join(c for c in str(p or "") if c.isdigit() or c == "+")
+
+
+def _config_phone(config) -> str:
+    """The number on a text channel, normalised. A saved config that is not
+    the expected shape is no number, never an error: one bad row must not
+    break the texted commands of every account."""
+    return _phone_norm(config.get("to_phone") if isinstance(config, dict) else None)
 
 def _find_user_by_phone(phone: str, db: Session):
     """Find a user whose personal SMS integration matches this phone."""
     norm = _phone_norm(phone)
     integrations = db.query(Integration).filter(Integration.type == "sms", Integration.enabled == True).all()
     for intg in integrations:
-        cfg = intg.config or {}
-        if _phone_norm(cfg.get("to_phone", "")) == norm:
+        if _config_phone(intg.config) == norm:
             return db.query(User).filter(User.id == intg.user_id).first()
     # A member's own number: the account they get alerts about.
     return orgs.account_by_phone(db, norm)
@@ -3868,8 +3877,7 @@ def _find_team_by_phone(phone: str, db: Session):
     norm = _phone_norm(phone)
     channels = db.query(TC).filter(TC.integration_type == "sms", TC.enabled == True).all()
     for ch in channels:
-        cfg = ch.config or {}
-        if _phone_norm(cfg.get("to_phone", "")) == norm:
+        if _config_phone(ch.config) == norm:
             return db.query(Team).filter(Team.id == ch.team_id).first(), ch
     return None, None
 
@@ -3904,7 +3912,7 @@ def _sms_sender(from_number: str, db: Session):
     found = orgs.members_by_phone(db, norm)
     shared = {
         str(intg.user_id) for intg in db.query(Integration).filter(Integration.type == "sms", Integration.enabled == True).all()  # noqa: E712
-        if _phone_norm((intg.config or {}).get("to_phone", "")) == norm
+        if _config_phone(intg.config) == norm
     }
     accounts = {str(account.id) for _, _, account in found} | shared
     if len(accounts) > 1:
@@ -4030,8 +4038,7 @@ async def twilio_sms_webhook(request: Request, db: Session = Depends(get_db)):
         disabled = 0
         norm = _phone_norm(from_number)
         for integration in integrations:
-            cfg = integration.config or {}
-            if _phone_norm(cfg.get("to_phone", "")) == norm:
+            if _config_phone(integration.config) == norm:
                 integration.enabled = False
                 disabled += 1
         disabled += orgs.stop_texts(db, norm)
