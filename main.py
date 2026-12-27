@@ -3887,21 +3887,36 @@ SMS_HELP = (
 SMS_ANSWER_WINDOW = timedelta(hours=6)
 
 
+SMS_AMBIGUOUS = ("This number is set up in more than one FinalPing account, so a command from it can't be "
+                 "matched to one. Remove it from all but one.")
+SHARED_PHONE = "Shared phone"
+
+
 def _sms_sender(from_number: str, db: Session):
-    """Who texted, and the account they work in: a person's own number from
-    Organization, or the number on one of an account's shared text channels."""
+    """Who texted, and the account they work in. A person's own number (from
+    Organization) is that person. The number on an account's shared text
+    channel is nobody in particular (person None): it may answer alerts and
+    ask, not claim or go on duty in anyone's name. A number that two
+    accounts gave is SMS_AMBIGUOUS: numbers are not verified, so nobody can
+    take over another's by typing it in."""
     norm = _phone_norm(from_number)
-    found = orgs.member_by_phone(db, norm)
+    found = orgs.members_by_phone(db, norm)
+    if len({str(account.id) for _, _, account in found}) > 1:
+        return SMS_AMBIGUOUS
     if found:
-        member, person, account = found
+        member, person, account = found[0]
         ws = orgs.workspace(db, person)
         return SimpleNamespace(person=person, account=account, org=ws.org, role=ws.role, member=member)
-    for intg in db.query(Integration).filter(Integration.type == "sms", Integration.enabled == True).all():  # noqa: E712
-        if _phone_norm((intg.config or {}).get("to_phone", "")) == norm:
-            account = db.query(User).filter(User.id == intg.user_id).first()
-            if account is not None:
-                return SimpleNamespace(person=account, account=account, org=orgs.org_of(db, account), role="owner", member=None)
-    return None
+    accounts = {
+        str(intg.user_id) for intg in db.query(Integration).filter(Integration.type == "sms", Integration.enabled == True).all()  # noqa: E712
+        if _phone_norm((intg.config or {}).get("to_phone", "")) == norm
+    }
+    if len(accounts) > 1:
+        return SMS_AMBIGUOUS
+    account = db.query(User).filter(User.id == uuid.UUID(accounts.pop())).first() if accounts else None
+    if account is None:
+        return None
+    return SimpleNamespace(person=None, account=account, org=orgs.org_of(db, account), role="channel", member=None)
 
 
 def _last_alert(db: Session, account, now: datetime):
@@ -3954,7 +3969,10 @@ async def _org_sms_command(raw_body: str, s, db: Session):
     if cmd == "STATUS":
         return _twiml_reply(await _sms_status(str(s.account.id)))
     if cmd == "ACK":
-        return _twiml_reply(_ack(db, s.account, orgs.person_name(s.person), now))
+        return _twiml_reply(_ack(db, s.account, orgs.person_name(s.person) if s.person else SHARED_PHONE, now))
+    if cmd in ("CLAIM", "UNCLAIM", "DUTY") and s.person is None:
+        return _twiml_reply("This is the account's shared number. To claim aircraft or go on duty, text from your own "
+                            "number: add it under Organization, My alerts, in the web app.")
     if cmd == "CLAIM":
         tail = args[0] if args else None
         if tail is None:
@@ -4020,6 +4038,8 @@ async def twilio_sms_webhook(request: Request, db: Session = Depends(get_db)):
         return _twiml_empty()
 
     sender = _sms_sender(from_number, db)
+    if sender == SMS_AMBIGUOUS:
+        return _twiml_reply(SMS_AMBIGUOUS)
     if sender is not None:
         return await _org_sms_command(raw_body, sender, db)
 

@@ -543,13 +543,49 @@ def test_texted_commands(outbox):
     assert main._sms_sender("+15555550123", db) is None
 
 
-def test_the_shared_text_channel_can_answer_too(outbox):
-    fleet()
+def test_the_shared_text_number_answers_but_is_nobody_in_particular(outbox):
+    ids = fleet()
+    join()
     call(OWNER, "POST", "/api/integrations", {"type": "sms", "config": {"to_phone": "+19405557777"}, "enabled": True})
     fire()
     assert "Acknowledged" in text("+19405557777", "ACK")
     db.expire_all()
-    assert db.query(NotificationLog).one().acked_by == "pilot"
+    assert {r.acked_by for r in db.query(NotificationLog).all()} == {"Shared phone"}
+    for command in ("CLAIM", "CLAIM N100FP", "UNCLAIM", "DUTY ON"):
+        assert "shared number" in text("+19405557777", command)
+    assert call(OWNER, "GET", "/api/org/claims").json()["claims"] == []
+    assert "Nobody is on duty" in text("+19405557777", "WHOSON")
+
+
+def test_a_number_given_by_two_accounts_answers_for_neither():
+    join()
+    prefs(phone="+19405551234")
+    third = new_user("third@example.com")
+    call(third, "PUT", "/api/org/my-alerts", {"phone": "+19405551234"})
+    assert main._sms_sender("+19405551234", db) == main.SMS_AMBIGUOUS
+
+
+def test_names_in_alerts_cannot_ping_or_format(monkeypatch):
+    messages = []
+
+    async def one(integration, message):
+        messages.append(message)
+        return True
+    monkeypatch.setattr(main.tracker, "send_via_integration", one)
+    ids = fleet()
+    api._integration("discord")
+    join()
+    db.get(User, CFI).display_name = "@everyone <b>**Sam**</b> see www.evil.example"
+    db.commit()
+    call(CFI, "POST", "/api/org/claims", {"aircraft_id": ids[0]})
+    fire()
+    tail = messages[0].rsplit("(claimed by ", 1)[1]
+    assert not any(x in tail for x in ("@", "<", ">", "*", "www."))
+    assert tail.startswith("everyone bSam/b see evil.example")
+    db.get(User, CFI).display_name = "@@@"
+    db.commit()
+    fire()
+    assert messages[1].endswith("(claimed by a member)")
 
 
 def test_someone_who_left_cannot_text_commands():
