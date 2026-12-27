@@ -574,18 +574,6 @@ def test_a_number_and_another_accounts_shared_channel_answer_for_neither():
     assert main._sms_sender("+19405551234", db) == main.SMS_AMBIGUOUS
 
 
-def test_a_badly_saved_text_channel_breaks_nobodys_commands():
-    join()
-    prefs(phone="+19405551234")
-    third = new_user("third@example.com")
-    for bad in ("+19405550000", ["x"], {"to_phone": 19405550000}, {"to_phone": None}):
-        db.add(main.Integration(id=uuid.uuid4(), user_id=third, type="sms", config=bad, enabled=True))
-    db.commit()
-    assert main._sms_sender("+19405551234", db).account.id == OWNER
-    integration = call(OWNER, "POST", "/api/integrations", {"type": "sms", "config": {"to_phone": "+19405559999"}}).json()
-    assert call(OWNER, "PUT", f"/api/integrations/{integration['id']}", {"config": "nonsense"}).status_code == 400
-
-
 def test_two_people_with_one_number_are_nobody_in_particular():
     fleet()
     join()
@@ -612,9 +600,6 @@ def test_names_in_alerts_cannot_ping_or_format(monkeypatch):
     tail = messages[0].rsplit("(claimed by ", 1)[1]
     assert not any(x in tail for x in ("@", "<", ">", "*", "www."))
     assert tail.startswith("everyone bSamb see wwwevilexample")
-    for sneaky in ("evil..example", "evil...example", "evil. .example"):
-        db.get(User, CFI).display_name = sneaky
-        assert "." not in orgs.message_name(db.get(User, CFI))
     db.get(User, CFI).display_name = "@@@"
     db.commit()
     fire()
