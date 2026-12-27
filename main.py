@@ -3898,24 +3898,27 @@ def _sms_sender(from_number: str, db: Session):
     channel is nobody in particular (person None): it may answer alerts and
     ask, not claim or go on duty in anyone's name. A number that two
     accounts gave is SMS_AMBIGUOUS: numbers are not verified, so nobody can
-    take over another's by typing it in."""
+    take over another's by typing it in. Two people in one account who gave
+    the same number are nobody in particular too."""
     norm = _phone_norm(from_number)
     found = orgs.members_by_phone(db, norm)
-    if len({str(account.id) for _, _, account in found}) > 1:
-        return SMS_AMBIGUOUS
-    if found:
-        member, person, account = found[0]
-        ws = orgs.workspace(db, person)
-        return SimpleNamespace(person=person, account=account, org=ws.org, role=ws.role, member=member)
-    accounts = {
+    shared = {
         str(intg.user_id) for intg in db.query(Integration).filter(Integration.type == "sms", Integration.enabled == True).all()  # noqa: E712
         if _phone_norm((intg.config or {}).get("to_phone", "")) == norm
     }
+    accounts = {str(account.id) for _, _, account in found} | shared
     if len(accounts) > 1:
         return SMS_AMBIGUOUS
-    account = db.query(User).filter(User.id == uuid.UUID(accounts.pop())).first() if accounts else None
+    if not accounts:
+        return None
+    account = found[0][2] if found else db.query(User).filter(User.id == uuid.UUID(accounts.pop())).first()
     if account is None:
         return None
+    if len({str(person.id) for _, person, _ in found}) == 1:
+        member, person, _ = found[0]
+        ws = orgs.workspace(db, person)
+        return SimpleNamespace(person=person, account=account, org=ws.org, role=ws.role, member=member)
+    # Only the shared channel has it, or several people in the account gave it.
     return SimpleNamespace(person=None, account=account, org=orgs.org_of(db, account), role="channel", member=None)
 
 
