@@ -104,17 +104,6 @@ def person_name(user) -> str:
     return (user.display_name or "").strip() or user.email.split("@")[0]
 
 
-# A name put in an alert goes to Discord, Slack, email and texts: nothing in it
-# may ping a whole channel, format the message or look like a link.
-_NAME_DROP = re.compile(r"[<>@*_`~|\\\[\]#]|://|www\.", re.I)
-
-
-def message_name(user) -> str:
-    name = _NAME_DROP.sub("", " ".join(person_name(user).split()))
-    name = "".join(c for c in name if c.isprintable()).strip()[:40].strip()
-    return name or "a member"
-
-
 def org_name(org, account) -> str:
     return (org.name if org else None) or person_name(account)
 
@@ -418,23 +407,21 @@ def account_by_phone(db, norm_phone: str):
     return db.query(User).filter(User.id == row.owner_user_id).first() if row else None
 
 
-def members_by_phone(db, norm_phone: str) -> list:
-    """(OrgMember, person, account) for everyone who gave this as their own
-    number, in the organization they work in now (someone who left keeps no
-    say). Used for the commands texted back, so texts need not be on. More
-    than one means nobody can tell whose it is: numbers are not verified."""
+def member_by_phone(db, norm_phone: str):
+    """(OrgMember, person, account) for the person whose own number this is,
+    or None. Used for the commands texted back, so texts need not be on."""
     if not norm_phone:
-        return []
-    out = []
+        return None
     for member in db.query(OrgMember).filter(OrgMember.alert_phone == norm_phone).order_by(OrgMember.joined_at).all():
         org = db.query(Organization).filter(Organization.id == member.org_id).first()
         person = db.query(User).filter(User.id == member.user_id).first()
         if org is None or person is None:
             continue
+        # Only the organization they work in now: someone who left keeps no say.
         ws = workspace(db, person)
         if ws.org is not None and ws.org.id == org.id:
-            out.append((member, person, ws.account))
-    return out
+            return member, person, ws.account
+    return None
 
 
 # ── On duty ──────────────────────────────────────────────────────────────────
@@ -471,7 +458,7 @@ def live_claims(db, account_id, now: datetime = None) -> list:
 
 def claimed_by_tail(db, account_id, now: datetime = None) -> dict:
     """{tail: who claimed it}, to say so in the alerts."""
-    return {a.tail_number: message_name(u) for _, a, u in live_claims(db, account_id, now)}
+    return {a.tail_number: person_name(u) for _, a, u in live_claims(db, account_id, now)}
 
 
 def _aircraft(db, account, aircraft_id=None, tail=None):
