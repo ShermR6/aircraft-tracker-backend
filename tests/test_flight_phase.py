@@ -56,11 +56,15 @@ def fly(monkeypatch):
     position for a minute, like FlyItalyADSB."""
     monkeypatch.setattr(tracker_mod, "datetime", _Clock)
 
-    def run(points, correction=0.0, until=None, elevation=ELEV, repeats=60):
+    def run(points, correction=0.0, until=None, elevation=ELEV, repeats=60, kind=None, wind=None, at=(LAT0, LON0, "KDTO"),
+            away=(), kinds=("landing", "takeoff"), full=False):
         monkeypatch.setattr(pressure, "correction_ft", lambda lat, lon: correction)
+        monkeypatch.setattr(pressure, "_recent", lambda lat, lon: wind and pressure.Report(1013.25, 0, None, *wind))
+        LAT0, LON0, code = at
         airspace = {"center_lat": LAT0, "center_lon": LON0, "field_elevation_ft_msl": elevation, "radius_nm": 10,
                     "floor_ft_agl": 0, "ceiling_ft_agl": 5000, "alert_distances_nm": [10.0, 5.0, 2.0]}
-        ut = tracker_mod.UserTracker("u", {"airspace": airspace, "airport_code": "KDTO"},
+        ut = tracker_mod.UserTracker("u", {"airspace": airspace, "airport_code": code, "away_field_alerts": bool(away),
+                                           "away_airports": set(away)},
                                      [{"icao24": "abc123", "tail_number": "N20381"}])
         out = []
         for s in range(10, (until or points[-1][0] + 200) + 1, 10):
@@ -69,15 +73,21 @@ def fly(monkeypatch):
             notes = []
             if heard and s - heard[-1][0] <= repeats:
                 t, lat, lon, alt, gs, track = heard[-1]
-                ac = {"lat": lat, "lon": lon, "alt_baro": alt, "gs": gs, "track": track, "seen_pos": s - t}
+                ac = {"lat": lat, "lon": lon, "alt_baro": alt, "gs": gs, "track": track, "seen_pos": s - t,
+                      **(kind or {})}
                 notes += asyncio.run(ut.check_and_notify(tracker_mod._aircraft_from_adsb("abc123", "N20381", ac, airspace)))
             notes += ut.landed_unheard("abc123")
-            out += [(s, n["type"]) for n in notes if n["type"] in ("landing", "takeoff")]
+            out += [(s, n if full else n["type"]) for n in notes if n["type"] in kinds]
         return out
     return run
 
 
-def final(*rows, track=180):
+def final(*rows, track=180, at=(LAT0, LON0, ELEV)):
+    LAT0, LON0, ELEV = at
+    return _final(rows, track, LAT0, LON0, ELEV)
+
+
+def _final(rows, track, LAT0, LON0, ELEV):
     """Positions north of the field: (seconds, nm, height above the field, kt[, track])."""
     return [(r[0], LAT0 + r[1] / 60.0, LON0, r[2] if r[2] == "ground" else ELEV + r[2], r[3], r[4] if len(r) > 4 else track)
             for r in rows]
@@ -170,6 +180,100 @@ def test_a_long_silence_never_blocks_the_next_landing(fly):
     assert [e for _, e in fly(pts)].count("landing") == 2
 
 
+# ── any aircraft, any airport ────────────────────────────────────────────────
+
+HELICOPTER = {"category": "A7", "t": "R44"}
+KASE, KGLE, KDFW = (39.2232, -106.869, 7820), (33.6514, -97.197, 845), (32.8968, -97.038, 607)
+
+
+def test_a_helicopter_hovering_or_working_slowly_has_not_landed(fly):
+    pts = final((10, 1.0, 500, 60), (20, 0.8, 300, 20), (30, 0.8, 300, 5), (40, 0.8, 280, 8), (50, 0.6, 150, 25))
+    assert fly(pts, until=60, kind=HELICOPTER) == []
+    assert fly(pts, until=60, kind={"t": "R44"}) == [], "known by its type when it sends no category"
+
+
+def test_a_helicopter_lands_and_lifts_off_slowly(fly):
+    pts = final((10, 0.8, 300, 40), (20, 0.4, 120, 25), (30, 0.2, 40, 8), (60, 0.2, 0, 0), (200, 0.2, 200, 5, 0),
+                (210, 0.3, 400, 30, 0))
+    assert [e for _, e in fly(pts, until=220, kind=HELICOPTER)] == ["landing", "takeoff"]
+
+
+def test_a_jet_lands_and_departs(fly):
+    pts = final((10, 6, 1900, 190), (30, 5, 1500, 160), (60, 3.7, 1100, 140), (90, 2.5, 700, 135), (110, 1.7, 400, 132),
+                (125, 1.1, 180, 130), (135, 0.75, 60, 128), (150, 0.2, 0, 90), (180, 0.2, "ground", 20),
+                (900, 0.1, "ground", 60, 0), (925, 0.7, 350, 160, 0), (935, 1.2, 900, 180, 0))
+    events = fly(pts, until=940, kind={"category": "A3"})
+    assert [e for _, e in events] == ["landing", "takeoff"] and 130 <= events[0][0] <= 150
+
+
+def test_a_light_aircraft_nearly_standing_still_in_a_gale_has_not_landed(fly):
+    pts = final((10, 1.4, 450, 34), (20, 1.3, 390, 28), (30, 1.2, 350, 27), (40, 1.1, 330, 26))
+    assert fly(pts, until=45, wind=(180.0, 35.0, 45.0)) == []
+    assert [e for _, e in fly(pts, until=45)] == ["landing"], "with no wind, 28 kt is not flying"
+
+
+def test_a_high_airport_and_a_wrong_saved_elevation(fly):
+    at = (KASE[0], KASE[1], "KASE")
+    pts = final((10, 1.4, 260, 80), (20, 1.1, 150, 75), (30, 0.8, 40, 70), (40, 0.4, 0, 55), (300, 0.1, 0, 40, 0),
+                (320, 0.6, 250, 75, 0), at=KASE)
+    for saved in (7820, 0, 782):
+        assert [e for _, e in fly(pts, until=330, at=at, elevation=saved)] == ["landing", "takeoff"], saved
+
+
+def test_lost_on_final_at_a_chosen_airport_uses_its_own_elevation(fly):
+    """KGLE is 202 ft higher than KDTO: measured from KDTO this was 380 ft up."""
+    pts = final((10, 1.6, 420, 75), (20, 1.4, 300, 72), (30, 1.1, 180, 70), at=KGLE)
+    got = fly(pts, until=200, away=["KGLE"], full=True)
+    assert [(n["type"], n["airport"]) for _, n in got] == [("landing", "KGLE")] and got[0][0] <= 100
+    assert fly(pts, until=200) == [], "not a chosen airport"
+
+
+def test_a_long_runway_far_from_the_centre_of_a_hub(fly):
+    pts = final((10, 4.0, 700, 140), (30, 3.2, 450, 138), (50, 2.45, 200, 135), (60, 2.1, 30, 130), at=KDFW)
+    # event_field places it: within 3 nm and nearest to KDFW
+    assert [e for _, e in fly(pts, until=80, at=(KDFW[0], KDFW[1], "KDFW"), elevation=607, kind={"category": "A5"})] == ["landing"]
+
+
+def test_airports_know_their_elevation_and_runways():
+    import airports
+    a = airports.details("kdto")
+    assert a["elevation_ft"] == 643 and 0.5 < a["half_nm"] < 0.65
+    assert airports.details("nowhere") is None and airports.at_field(None, None) is None
+    assert airports.at_field(33.0516, -97.2321, "52F")["elevation_ft"] == 643      # a small strip, by its FAA name
+    assert airports.at_field(LAT0, LON0, "MYSTRIP")["named"] is False
+    assert airports.at_field(LAT0, LON0, "KASE")["ident"] == "KDTO", "the name is not where the field is"
+    strip = {"center_lat": LAT0, "center_lon": LON0, "field_elevation_ft_msl": 700,
+             "airport": airports.at_field(LAT0, LON0, "MYSTRIP")}
+    assert tracker_mod._field_elevation(strip) == 700, "a custom field keeps what its owner saved"
+
+
+# ── ETA ──────────────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("nm,kt,low,high", [(10, 95, 7, 8), (5, 95, 4, 5), (2, 80, 1, 2), (10, 220, 3, 5), (20, 250, 5, 7),
+                                            (5, 60, 6, 7), (3, None, 2, 3), (1, 5, 1, 3), (0, 90, 1, 1)])
+def test_the_eta_follows_the_aircrafts_own_speed(nm, kt, low, high):
+    import eta
+    assert low <= eta.shown(nm, kt) <= high
+
+
+def test_an_arrival_is_noted_with_the_wind_and_nothing_about_whose(fly, monkeypatch):
+    import eta
+    from models import ArrivalEta
+    monkeypatch.setattr(eta, "_pending", [])
+    monkeypatch.setattr(eta, "_last_prune", None)
+    pts = final((10, 6, 1500, 95), (30, 5.1, 1400, 95), (120, 2.6, 800, 90), (140, 2.1, 600, 85), (170, 1.3, 280, 75),
+                (190, 0.8, 40, 68))
+    fly(pts, until=200, wind=(180.0, 12.0, 18.0), kind={"category": "A1"})
+    api._db_mod.Base.metadata.create_all(api._engine)
+    api._shared.query(ArrivalEta).delete(); api._shared.commit()
+    eta.flush(api._SessionLocal)
+    rows = api._shared.query(ArrivalEta).order_by(ArrivalEta.nm.desc()).all()
+    assert [r.ring for r in rows] == ["5nm", "2nm"] and eta._pending == []
+    assert (rows[0].field, rows[0].category, rows[0].wind_dir, rows[0].wind_kt, rows[0].gust_kt) == ("KDTO", "A1", 180, 12, 18)
+    assert 2 <= rows[0].actual_min <= 3
+    assert not {"tail", "owner", "user_id", "icao24"} & set(ArrivalEta.__table__.columns.keys())
+
+
 # ── the receiver ─────────────────────────────────────────────────────────────
 
 def test_a_receiver_calling_a_slow_final_ground_is_not_believed(monkeypatch):
@@ -205,23 +309,23 @@ def _station(lat, lon, altim, age=600, **more):
 def test_the_nearest_recent_station_is_used():
     rows = [_station(33.6, -97.2, 1001), _station(33.21, -97.2, 1024.5, elev=199), _station(33.2, -97.2, 990, age=5 * 3600),
             _station(33.2, -97.2, None), {"nonsense": 1}]
-    hpa, _, elev = pressure.nearest_report(rows, LAT0, LON0, time.time())
-    assert hpa == 1024.5 and round(elev) == 653
+    found = pressure.nearest_report(rows, LAT0, LON0, time.time())
+    assert found.hpa == 1024.5 and round(found.elevation_ft) == 653
     assert pressure.nearest_report([], LAT0, LON0, time.time()) is None
     assert pressure.nearest_report({"error": "x"}, LAT0, LON0, time.time()) is None
 
 
 def test_correction_and_its_age(monkeypatch):
     key = pressure._key(LAT0, LON0)
-    monkeypatch.setitem(pressure._reports, key, (1023.25, time.time(), 653.0))
+    monkeypatch.setitem(pressure._reports, key, pressure.Report(1023.25, time.time(), 653.0))
     assert pressure.correction_ft(LAT0, LON0) == pytest.approx(273)
-    monkeypatch.setitem(pressure._reports, key, (1023.25, time.time() - 4 * 3600, 653.0))
+    monkeypatch.setitem(pressure._reports, key, pressure.Report(1023.25, time.time() - 4 * 3600, 653.0))
     assert pressure.correction_ft(LAT0, LON0) is None
     assert pressure.correction_ft(0, 0) is None
 
 
 def test_an_elevation_never_filled_in_comes_from_the_station(monkeypatch):
-    monkeypatch.setitem(pressure._reports, pressure._key(LAT0, LON0), (1013.25, time.time(), 653.0))
+    monkeypatch.setitem(pressure._reports, pressure._key(LAT0, LON0), pressure.Report(1013.25, time.time(), 653.0))
     at = {"center_lat": LAT0, "center_lon": LON0}
     assert tracker_mod._field_elevation(dict(at, field_elevation_ft_msl=0)) == 653
     assert tracker_mod._field_elevation(dict(at, field_elevation_ft_msl=643)) == 643
@@ -235,3 +339,19 @@ def test_a_failed_weather_request_is_quiet(monkeypatch):
     monkeypatch.setattr(pressure.aiohttp, "ClientSession", Broken)
     monkeypatch.setattr(pressure, "_asked", {})
     asyncio.run(pressure.refresh([(LAT0, LON0), (None, None)]))
+
+
+def test_wind_from_a_report():
+    get = lambda **w: pressure.nearest_report([_station(LAT0, LON0, 1013, **w)], LAT0, LON0, time.time())
+    assert get(wdir=210, wspd=12, wgst=20)[3:] == (210, 12, 20)
+    assert get(wdir="VRB", wspd=4)[3:] == (None, 4, None)
+    assert get(wdir=0, wspd=0)[3:] == (None, 0, None)
+    assert get()[3:] == (None, None, None)
+
+
+def test_only_a_headwind_counts(monkeypatch):
+    monkeypatch.setitem(pressure._reports, pressure._key(LAT0, LON0), pressure.Report(1013, time.time(), None, 180.0, 20.0))
+    assert pressure.headwind_kt(LAT0, LON0, 180) == pytest.approx(20)
+    assert pressure.headwind_kt(LAT0, LON0, 90) == pytest.approx(0, abs=1e-6)
+    assert pressure.headwind_kt(LAT0, LON0, 0) == 0 and pressure.headwind_kt(LAT0, LON0, None) == 0
+    assert pressure.headwind_kt(0, 0, 180) == 0

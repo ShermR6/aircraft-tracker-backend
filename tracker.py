@@ -24,6 +24,8 @@ import flight_trails
 import flight_history
 import coverage
 import heard
+import airports
+import eta
 import flight_phase
 import pressure
 from alert_rules import send_channels_for_tier, routed_integrations, approach_headings, heading_allowed
@@ -323,6 +325,56 @@ def _save_flight_trails() -> None:
         print(f"Flight history not saved: {type(e).__name__}: {e}")
 
 
+# Aircraft that can fly slowly or stand still in the air: rotorcraft, balloons,
+# ultralights and drones by ADS-B category, common helicopters by type when
+# the category is missing.
+HOVER_CATEGORIES = {'A7', 'B2', 'B4', 'B6'}
+HOVER_TYPES = {'R22', 'R44', 'R66', 'B06', 'B06T', 'B47G', 'B105', 'B212', 'B222', 'B230', 'B407', 'B412', 'B427', 'B429',
+               'B430', 'B505', 'A109', 'A119', 'A139', 'A169', 'A189', 'AS32', 'AS50', 'AS55', 'AS65', 'BK17', 'EC20',
+               'EC30', 'EC35', 'EC45', 'EC55', 'EC75', 'EN28', 'EN48', 'EXPL', 'G2CA', 'GAZL', 'H269', 'H47', 'H500',
+               'H60', 'H64', 'MD52', 'MD60', 'S61', 'S64', 'S76', 'S92', 'UH1', 'UH1Y'}
+
+
+def _hovers(aircraft_data: dict) -> bool:
+    category = str(aircraft_data.get('category') or '').upper()
+    if category and category not in ('A0', 'B0', 'C0', 'D0'):
+        return category in HOVER_CATEGORIES
+    return str(aircraft_data.get('type_code') or '').upper() in HOVER_TYPES
+
+
+def _place(lat, lon, airspace: dict) -> dict:
+    """The field a position is judged against: the account's own, unless it is
+    at one of the other airports it chose. {lat, lon, elevation, half, reach,
+    ident (None for its own)}."""
+    c_lat, c_lon = airspace['center_lat'], airspace['center_lon']
+    home = airspace.get('airport') or {}
+    here = {'lat': c_lat, 'lon': c_lon, 'elevation': _field_elevation(airspace), 'ident': None,
+            'half': home.get('half_nm') or flight_phase.HALF_NM,
+            'reach': home.get('reach_nm') or flight_phase.HALF_NM}
+    if lat is None or lon is None:
+        return here
+    nearest = _nm_between(c_lat, c_lon, lat, lon)
+    if nearest <= AT_HOME_FIELD_NM:
+        return here
+    for a in airspace.get('away') or ():
+        nm = _nm_between(a['lat'], a['lon'], lat, lon)
+        if nm <= flight_phase.FIELD_NM and nm < nearest and a['elevation_ft'] is not None:
+            nearest = nm
+            here = {'lat': a['lat'], 'lon': a['lon'], 'elevation': float(a['elevation_ft']), 'ident': a['ident'],
+                    'half': a['half_nm'] or flight_phase.HALF_NM, 'reach': a['reach_nm'] or flight_phase.HALF_NM}
+    return here
+
+
+def _corrected(alt, lat, lon, airspace: dict):
+    """(altitude corrected for the pressure where the aircraft is, whether it
+    could be)."""
+    place = _place(lat, lon, airspace)
+    correction = pressure.correction_ft(place['lat'], place['lon'])
+    if isinstance(alt, (int, float)) and correction is not None:
+        alt = alt + correction
+    return alt, correction is not None
+
+
 def _aircraft_from_adsb(icao24: str, tail: str, ac: dict, airspace: dict) -> dict:
     """A network aircraft in the shape check_and_notify takes. `on_ground` is
     what this one position says by itself; check_and_notify decides with the
@@ -331,9 +383,7 @@ def _aircraft_from_adsb(icao24: str, tail: str, ac: dict, airspace: dict) -> dic
     alt = ac.get('alt_baro')
     seen_pos = ac.get('seen_pos')  # seconds since the position was heard
     says_ground = alt == 'ground'
-    correction = pressure.correction_ft(airspace.get('center_lat'), airspace.get('center_lon'))
-    if isinstance(alt, (int, float)) and correction is not None:
-        alt = alt + correction
+    alt, corrected = _corrected(alt, ac.get('lat'), ac.get('lon'), airspace)
     out = {
         'icao24': icao24,
         'callsign': tail,
@@ -341,7 +391,9 @@ def _aircraft_from_adsb(icao24: str, tail: str, ac: dict, airspace: dict) -> dic
         'longitude': ac.get('lon'),
         'baro_altitude': alt if isinstance(alt, (int, float)) else None,
         'says_ground': says_ground,
-        'altitude_corrected': correction is not None,
+        'altitude_corrected': corrected,
+        'category': ac.get('category'),
+        'type_code': ac.get('t'),
         'velocity': ac.get('gs'),
         'heading': ac.get('track'),
         'source': 'adsb',
@@ -360,16 +412,21 @@ def _nm_between(lat1, lon1, lat2, lon2) -> float:
 
 
 def _field_elevation(airspace: dict) -> float:
-    """The field's elevation, ft. One saved as 0 (never filled in) is taken
-    from the weather station on the field, if there is one."""
-    saved = float(airspace.get('field_elevation_ft_msl') or 0)
+    """The field's elevation, ft: the airport's own where it is a known one,
+    else what was saved. With neither, that of the nearest airport or of a
+    weather station on the field."""
+    airport = airspace.get('airport') or {}
+    known, saved = airport.get('elevation_ft'), float(airspace.get('field_elevation_ft_msl') or 0)
+    if known is not None and (airport.get('named') or not saved):
+        return float(known)
     return saved or pressure.elevation_ft(airspace.get('center_lat'), airspace.get('center_lon')) or 0.0
 
 
 def _fix(aircraft_data: dict, airspace: dict) -> flight_phase.Fix:
-    """A position as flight_phase reads it, measured from the account's field."""
+    """A position as flight_phase reads it, measured from the field it is at."""
     lat, lon = aircraft_data['latitude'], aircraft_data['longitude']
-    c_lat, c_lon = airspace['center_lat'], airspace['center_lon']
+    place = _place(lat, lon, airspace)
+    c_lat, c_lon = place['lat'], place['lon']
     alt, track, gs = aircraft_data.get('baro_altitude'), aircraft_data.get('heading'), aircraft_data.get('velocity')
     off = None
     if isinstance(track, (int, float)):
@@ -378,10 +435,15 @@ def _fix(aircraft_data: dict, airspace: dict) -> flight_phase.Fix:
         at=aircraft_data.get('fix_at'),
         nm=_nm_between(c_lat, c_lon, lat, lon),
         says_ground=bool(aircraft_data.get('says_ground')),
-        agl=float(alt) - _field_elevation(airspace) if isinstance(alt, (int, float)) else None,
+        agl=float(alt) - place['elevation'] if isinstance(alt, (int, float)) else None,
         gs=float(gs) if isinstance(gs, (int, float)) else None,
         off_field_deg=off,
         trusted=bool(aircraft_data.get('altitude_corrected')),
+        half_nm=place['half'],
+        reach_nm=max(place['half'], place['reach']),
+        headwind=pressure.headwind_kt(c_lat, c_lon, track),
+        hovers=_hovers(aircraft_data),
+        field=place['ident'],
     )
 
 
@@ -397,9 +459,7 @@ def _aircraft_from_ground(icao24: str, tail: str, fix: dict, airspace: dict) -> 
     says_ground = flagged and alt is None
     if alt is None and not flagged:
         alt = fix.get('altitude')
-    correction = pressure.correction_ft(airspace.get('center_lat'), airspace.get('center_lon'))
-    if isinstance(alt, (int, float)) and correction is not None:
-        alt = alt + correction
+    alt, corrected = _corrected(alt, fix.get('lat'), fix.get('lon'), airspace)
     heading = fix.get('heading')
     return {
         'icao24': icao24,
@@ -408,7 +468,7 @@ def _aircraft_from_ground(icao24: str, tail: str, fix: dict, airspace: dict) -> 
         'longitude': fix.get('lon'),
         'baro_altitude': alt,
         'says_ground': says_ground,
-        'altitude_corrected': correction is not None,
+        'altitude_corrected': corrected,
         'on_ground': flagged,
         'velocity': fix.get('speed'),
         # The receiver sends 0 when it has no track; that is not a heading.
@@ -445,6 +505,13 @@ class UserTracker:
         self.config = config
         self.aircraft_to_track = {a['icao24']: a['tail_number'] for a in aircraft_list if a.get('icao24')}
         self.aircraft_alert_distances = {a['icao24']: a.get('alert_distances') for a in aircraft_list if a.get('icao24')}
+
+        # The airports themselves: elevation and runways, from airports.json.
+        airspace = config.get('airspace') or {}
+        airspace['airport'] = airports.at_field(airspace.get('center_lat'), airspace.get('center_lon'),
+                                                config.get('airport_code'))
+        chosen = config.get('away_airports') if config.get('away_field_alerts') else None
+        airspace['away'] = [a for a in map(airports.details, sorted(chosen or ())) if a]
 
         # State tracking
         self.aircraft_state = {}
@@ -559,6 +626,9 @@ class UserTracker:
 
         airspace = self.config['airspace']
         known = self.aircraft_state.get(aircraft_id, {})
+        # What kind of aircraft it is does not come with every position.
+        for k in ('category', 'type_code'):
+            aircraft_data[k] = aircraft_data.get(k) or known.get(k)
         fix = _fix(aircraft_data, airspace)
         last_fix = known.get('fix')
         if (last_fix is not None and fix.at is not None and last_fix.at is not None
@@ -685,10 +755,11 @@ class UserTracker:
                         # Send the distance alert
                         if self.should_notify(f'distance_{alert_distance}', aircraft_id):
                             speed_kts = aircraft_data.get('velocity')
-                            if speed_kts and speed_kts > 30:
-                                eta_minutes = max(1, int((distance_nm / speed_kts) * 60)) + 2
-                            else:
-                                eta_minutes = max(1, int(distance_nm / 1.5)) + 2
+                            eta_minutes = eta.shown(distance_nm, speed_kts)
+                            eta.note(self.aircraft_state.setdefault(aircraft_id, {}), datetime.utcnow(),
+                                     self.config.get('airport_code'), alert_key, distance_nm, speed_kts,
+                                     eta.minutes(distance_nm, speed_kts), aircraft_data.get('category'),
+                                     pressure.wind(airspace['center_lat'], airspace['center_lon']))
                             notifications.append({
                                 'type': alert_key,
                                 'tail': callsign,
@@ -737,7 +808,8 @@ class UserTracker:
 
         # Takeoff: was on ground, now airborne.
         # First heard again well above the field, it took off some time ago.
-        if was_on_ground is True and on_ground is False and altitude_agl_ft <= 1500:
+        height_ft = fix.agl if fix.near and fix.agl is not None else altitude_agl_ft
+        if was_on_ground is True and on_ground is False and height_ft <= 1500:
             # A departure is not an arrival: the rings it took off inside stay
             # quiet until it has been well outside them again. Without this, a
             # pattern or a turn back after take-off "crossed 2 nm".
@@ -777,6 +849,9 @@ class UserTracker:
             report = False      # the landing already called, a little early
         if was_on_ground is False and on_ground:
             known['landing_was_early'] = False
+            if report and not field:
+                eta.landed(known, datetime.utcnow())
+            known.pop('eta_notes', None)
         if report:
             if self.should_notify('landing', aircraft_id):
                 notifications.append({
@@ -803,6 +878,8 @@ class UserTracker:
             'landed_unheard': False,
             'last_update': datetime.now(),
             'fix': fix,
+            'category': aircraft_data.get('category'),
+            'type_code': aircraft_data.get('type_code'),
             # The position before this one (the same one read again is not it).
             'fix_before': (last_fix if last_fix is None or last_fix.at != fix.at
                            and abs((fix.at - last_fix.at).total_seconds()) >= 2 else known.get('fix_before')),
@@ -835,6 +912,9 @@ class UserTracker:
         state.update(on_ground=True, landed=True, landed_unheard=True, landing_was_early=False)
         if not same:
             state['unheard_landing_at'] = now
+            if report and not field:
+                eta.landed(state, now)
+        state.pop('eta_notes', None)
         if not report or same or not self.should_notify('landing', aircraft_id):
             return []
         return [{
@@ -1055,11 +1135,13 @@ class CloudAircraftTracker:
                     _save_flight_trails()
                     coverage.flush(SessionLocal)
                 heard.flush(SessionLocal)
+                eta.flush(SessionLocal)
                 if pressure_task is None or pressure_task.done():
                     # On the side: tracking never waits for the weather.
                     pressure_task = asyncio.create_task(pressure.refresh([
-                        (t.config['airspace']['center_lat'], t.config['airspace']['center_lon'])
-                        for t in list(self.user_trackers.values())]))
+                        spot for t in list(self.user_trackers.values())
+                        for spot in [(t.config['airspace']['center_lat'], t.config['airspace']['center_lon'])]
+                        + [(a['lat'], a['lon']) for a in t.config['airspace'].get('away') or ()]]))
                 if started - last_escalation >= 60:
                     last_escalation = started
                     await self.run_escalation_check()

@@ -134,6 +134,25 @@ class CoverageGap(Base):
     receiver = Column(String(8), nullable=True)            # up / part / down
 
 
+class ArrivalEta(Base):
+    """How long an arrival took against the ETA its ring alert gave, with the
+    wind then. No tail number and no account. See eta.py."""
+    __tablename__ = "arrival_etas"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    at = Column(DateTime, nullable=False, index=True)
+    field = Column(String(8), nullable=True)
+    ring = Column(String(8), nullable=False)
+    nm = Column(Float, nullable=False)
+    speed_kt = Column(Integer, nullable=True)
+    category = Column(String(4), nullable=True)           # ADS-B emitter category, e.g. A1
+    eta_min = Column(Float, nullable=False)
+    actual_min = Column(Float, nullable=False)
+    wind_dir = Column(Float, nullable=True)
+    wind_kt = Column(Float, nullable=True)
+    gust_kt = Column(Float, nullable=True)
+
+
 class FlightTrailRow(Base):
     """One aircraft's flight path so far, saved so a restart does not lose
     it. The working copy is in memory: see flight_trails.py."""
