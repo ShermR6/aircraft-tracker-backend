@@ -4256,6 +4256,18 @@ async def startup_event():
         logger.warning("Flight trails not loaded: %s", e)
 
     logger.info("Initializing global aircraft tracker...")
+    # Which aircraft were on the ground or flying before the restart. Read
+    # before tracking starts; each account's part is used as it is loaded.
+    try:
+        import tracker_memory
+        _mem_db = SessionLocal()
+        try:
+            logger.info("Remembered %d aircraft from before the restart", tracker_memory.load(_mem_db))
+        finally:
+            _mem_db.close()
+    except Exception as e:
+        logger.warning("Tracker memory not loaded: %s", e)
+
     await tracker.start()
 
     # Load all existing users into the tracker
@@ -4430,6 +4442,8 @@ async def startup_event():
             except Exception as e:
                 logger.error("Failed to load tracker for team %s: %s", team.id, e)
         logger.info("Loaded %d teams into tracker", len(teams))
+        import tracker_memory
+        tracker_memory.loading_done()
     except Exception as e:
         logger.error("Error loading users on startup: %s", e)
     finally:
@@ -5802,4 +5816,6 @@ async def shutdown_event():
     except Exception as e:
         logger.warning("Flight trails not saved at shutdown: %s", e)
     await tracker.stop()
+    from tracker import save_memory
+    save_memory(tracker.user_trackers)
     logger.info("Shutdown complete")

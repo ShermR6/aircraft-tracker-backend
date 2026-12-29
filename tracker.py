@@ -28,6 +28,7 @@ import airports
 import eta
 import flight_phase
 import pressure
+import tracker_memory
 from alert_rules import send_channels_for_tier, routed_integrations, approach_headings, heading_allowed
 from models import read_optional_column
 import orgs
@@ -302,6 +303,19 @@ def _fresh_ground_fix(fix) -> Optional[dict]:
     if at is None or (datetime.utcnow() - at).total_seconds() > _gs.GROUND_POSITION_MAX_AGE_SECONDS:
         return None
     return fix
+
+
+def save_memory(trackers: dict) -> None:
+    """What is known about each aircraft, for after a restart. A failure
+    here never stops tracking."""
+    try:
+        db = SessionLocal()
+        try:
+            tracker_memory.save(db, trackers)
+        finally:
+            db.close()
+    except Exception as e:
+        print(f"Tracker memory not saved: {type(e).__name__}: {e}")
 
 
 def _save_flight_trails() -> None:
@@ -944,6 +958,9 @@ class CloudAircraftTracker:
 
     async def start(self):
         """Start the global tracker"""
+        # Nothing was listening until now, so an aircraft remembered from
+        # before the restart has not been silent for that time.
+        self._network_down_at = datetime.utcnow()
         self.running = True
         self.task = asyncio.create_task(self.tracking_loop())
 
@@ -1044,6 +1061,8 @@ class CloudAircraftTracker:
         old = self.user_trackers.get(user_id)
         if old is not None:
             fresh.adopt_state(old)
+        else:
+            tracker_memory.restore(user_id, fresh)
         self.user_trackers[user_id] = fresh
 
     async def update_team_aircraft(self, team_id: str, db: Session):
@@ -1106,7 +1125,10 @@ class CloudAircraftTracker:
             for a in aircraft_rows
         ]
 
-        self.user_trackers[tracker_key] = UserTracker(tracker_key, config, aircraft_list)
+        fresh = UserTracker(tracker_key, config, aircraft_list)
+        if tracker_key not in self.user_trackers:
+            tracker_memory.restore(tracker_key, fresh)
+        self.user_trackers[tracker_key] = fresh
 
     def cycle_seconds(self) -> int:
         """How often the tracker runs: as often as TRACK_MIN_CYCLE_SECONDS
@@ -1133,6 +1155,7 @@ class CloudAircraftTracker:
                 if started - last_save >= 30:
                     last_save = started
                     _save_flight_trails()
+                    save_memory(self.user_trackers)
                     coverage.flush(SessionLocal)
                 heard.flush(SessionLocal)
                 eta.flush(SessionLocal)

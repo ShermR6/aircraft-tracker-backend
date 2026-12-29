@@ -166,6 +166,17 @@ class FlightTrailRow(Base):
     points = Column(JSON, nullable=False)       # [[epoch_seconds, lat, lon], ...]
 
 
+class TrackerMemory(Base):
+    """What the tracker knows about one aircraft (on the ground or flying,
+    ring alerts sent), so a restart does not lose it: see tracker_memory.py."""
+    __tablename__ = "tracker_memory"
+
+    owner = Column(String(64), primary_key=True)
+    icao24 = Column(String(12), primary_key=True)
+    saved_at = Column(DateTime, nullable=False)
+    memory = Column(JSON, nullable=False)
+
+
 class License(Base):
     """License keys"""
     __tablename__ = "licenses"

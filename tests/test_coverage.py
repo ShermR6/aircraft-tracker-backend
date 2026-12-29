@@ -531,7 +531,7 @@ def test_the_key_budget_follows_its_1000_a_day_limit(monkeypatch):
     pace = to_midnight / (tracker_mod.ADSB_KEY_DAILY_BUDGET - tracker_mod.ADSB_SPARE)
     trk._adsb_sent = [_time.monotonic() - max(16, pace - 5)]
     assert trk._adsb_turn() is (pace - 5 < 16 and pace <= 16)    # not yet, unless the day is nearly over
-    trk._adsb_sent = [_time.monotonic() - pace - 1]
+    trk._adsb_sent = [_time.monotonic() - max(pace, tracker_mod.ADSB_KEY_MIN_SECONDS) - 1]
     assert trk._adsb_turn() is True
 
 
