@@ -24,6 +24,8 @@ import flight_trails
 import flight_history
 import coverage
 import heard
+import flight_phase
+import pressure
 from alert_rules import send_channels_for_tier, routed_integrations, approach_headings, heading_allowed
 from models import read_optional_column
 import orgs
@@ -103,12 +105,14 @@ REARM_AFTER_MINUTES = 30
 # One minute, like the old per-alert cooldown: no pattern lap is that quick,
 # so every lap still reports its landing and takeoff.
 REPEAT_WINDOW_MINUTES = 1
-# A landing is assumed for an aircraft lost from sight only when it was last
-# seen this close and this low, and has then been missing this long (time, not
-# polls: the cycle is 10-30 s, see cycle_seconds).
-LOST_LANDING_NM = 2.0
-LOST_LANDING_AGL_FT = 800
-LOST_LANDING_SECONDS = 90
+# A ring counts as crossed this far outside it, so the alert is not a cycle
+# late. Was 0.9 nm, from when the tracker ran every 30 s: "crossed 2 nm" went
+# out at 2.9. At 10 s an aircraft covers about 0.3 nm a cycle.
+RING_BUFFER_NM = 0.3
+# A position this much older than one already used says nothing new. The two
+# networks lag each other, and an old fix on final after a newer one on the
+# runway read as a takeoff.
+OLDER_FIX_SECONDS = 5
 # On the live map, an aircraft last heard this close and this low, and then
 # not heard for this long, is shown as on the ground with no position: it has
 # landed below coverage. Looser than the alert rule above, which has to be
@@ -309,67 +313,106 @@ def _save_flight_trails() -> None:
 
 
 def _aircraft_from_adsb(icao24: str, tail: str, ac: dict, airspace: dict) -> dict:
-    """An adsb.lol aircraft in the shape check_and_notify takes, with the
-    ground detection the tracker has always used for it."""
-    alt_baro = ac.get('alt_baro')
-    gs = ac.get('gs')
-    seen_pos = ac.get('seen_pos')  # seconds since last position update
-
-    # Ground detection: multiple signals
-    is_on_ground = alt_baro == 'ground'
-
-    if not is_on_ground and alt_baro is not None and alt_baro != 'ground':
-        field_elev = float(airspace.get('field_elevation_ft_msl', 0) or 0)
-        alt_agl = float(alt_baro) - field_elev if isinstance(alt_baro, (int, float)) else 999
-
-        # On ground if: altitude within 150ft of field AND speed under 50kts (or no speed reported)
-        if alt_agl < 150 and (gs is None or gs < 50):
-            is_on_ground = True
-
-        # On ground if: very close to airport, low altitude, and stale position data (>30s)
-        ac_lat = ac.get('lat')
-        ac_lon = ac.get('lon')
-        if ac_lat and ac_lon and seen_pos is not None and seen_pos > 30:
-            center_lat = float(airspace['center_lat'])
-            center_lon = float(airspace['center_lon'])
-            dlat = abs(float(ac_lat) - center_lat) * 60
-            dlon = abs(float(ac_lon) - center_lon) * 60 * 0.85  # rough cos correction
-            approx_dist = (dlat**2 + dlon**2) ** 0.5
-            if approx_dist < 3 and alt_agl < 500:
-                is_on_ground = True
-
-    return {
+    """A network aircraft in the shape check_and_notify takes. `on_ground` is
+    what this one position says by itself; check_and_notify decides with the
+    flight so far (flight_phase.py). The altitude is corrected for the air
+    pressure at the field when that is known."""
+    alt = ac.get('alt_baro')
+    seen_pos = ac.get('seen_pos')  # seconds since the position was heard
+    says_ground = alt == 'ground'
+    correction = pressure.correction_ft(airspace.get('center_lat'), airspace.get('center_lon'))
+    if isinstance(alt, (int, float)) and correction is not None:
+        alt = alt + correction
+    out = {
         'icao24': icao24,
         'callsign': tail,
         'latitude': ac.get('lat'),
         'longitude': ac.get('lon'),
-        'baro_altitude': alt_baro,
-        'on_ground': is_on_ground,
-        'velocity': gs,
+        'baro_altitude': alt if isinstance(alt, (int, float)) else None,
+        'says_ground': says_ground,
+        'altitude_corrected': correction is not None,
+        'velocity': ac.get('gs'),
         'heading': ac.get('track'),
         'source': 'adsb',
+        'fix_at': datetime.utcnow() - timedelta(seconds=float(seen_pos) if isinstance(seen_pos, (int, float)) else 0),
     }
+    out['on_ground'] = says_ground
+    if out['latitude'] is not None and out['longitude'] is not None:
+        out['on_ground'] = flight_phase.is_on_ground(_fix(out, airspace))
+    return out
 
 
-def _aircraft_from_ground(icao24: str, tail: str, fix: dict) -> dict:
+def _nm_between(lat1, lon1, lat2, lon2) -> float:
+    lat1, lon1, lat2, lon2 = map(radians, (float(lat1), float(lon1), float(lat2), float(lon2)))
+    a = sin((lat2 - lat1) / 2) ** 2 + cos(lat1) * cos(lat2) * sin((lon2 - lon1) / 2) ** 2
+    return 3440.065 * 2 * asin(sqrt(a))
+
+
+def _field_elevation(airspace: dict) -> float:
+    """The field's elevation, ft. One saved as 0 (never filled in) is taken
+    from the weather station on the field, if there is one."""
+    saved = float(airspace.get('field_elevation_ft_msl') or 0)
+    return saved or pressure.elevation_ft(airspace.get('center_lat'), airspace.get('center_lon')) or 0.0
+
+
+def _fix(aircraft_data: dict, airspace: dict) -> flight_phase.Fix:
+    """A position as flight_phase reads it, measured from the account's field."""
+    lat, lon = aircraft_data['latitude'], aircraft_data['longitude']
+    c_lat, c_lon = airspace['center_lat'], airspace['center_lon']
+    alt, track, gs = aircraft_data.get('baro_altitude'), aircraft_data.get('heading'), aircraft_data.get('velocity')
+    off = None
+    if isinstance(track, (int, float)):
+        off = abs((float(track) - bearing_to(lat, lon, c_lat, c_lon) + 180) % 360 - 180)
+    return flight_phase.Fix(
+        at=aircraft_data.get('fix_at'),
+        nm=_nm_between(c_lat, c_lon, lat, lon),
+        says_ground=bool(aircraft_data.get('says_ground')),
+        agl=float(alt) - _field_elevation(airspace) if isinstance(alt, (int, float)) else None,
+        gs=float(gs) if isinstance(gs, (int, float)) else None,
+        off_field_deg=off,
+        trusted=bool(aircraft_data.get('altitude_corrected')),
+    )
+
+
+def _aircraft_from_ground(icao24: str, tail: str, fix: dict, airspace: dict) -> dict:
     """A receiver position in the shape check_and_notify takes. The receiver
     marks an aircraft on the ground when the decoder says so or when it is
-    under 50 kt (the same speed adsb.lol fixes are judged by), and then reports
-    field elevation instead of its altitude."""
-    on_ground = bool(fix.get('on_ground'))
+    under 50 kt, and then sends field elevation as its altitude. A real one in
+    alt_baro means it was only slow (final into a strong wind), which is left
+    to flight_phase to judge."""
+    alt = fix.get('alt_baro')
+    alt = alt if isinstance(alt, (int, float)) else None
+    flagged = bool(fix.get('on_ground'))
+    says_ground = flagged and alt is None
+    if alt is None and not flagged:
+        alt = fix.get('altitude')
+    correction = pressure.correction_ft(airspace.get('center_lat'), airspace.get('center_lon'))
+    if isinstance(alt, (int, float)) and correction is not None:
+        alt = alt + correction
     heading = fix.get('heading')
+    fix_at = datetime.utcnow()
+    try:
+        if fix.get('updated_at'):
+            fix_at = datetime.fromisoformat(str(fix['updated_at']).replace('Z', ''))
+    except ValueError:
+        pass
     return {
         'icao24': icao24,
         'callsign': tail,
         'latitude': fix.get('lat'),
         'longitude': fix.get('lon'),
-        'baro_altitude': None if on_ground else fix.get('altitude'),
-        'on_ground': on_ground,
+        'baro_altitude': alt,
+        'says_ground': says_ground,
+        'altitude_corrected': correction is not None,
+        'on_ground': flagged,
         'velocity': fix.get('speed'),
         # The receiver sends 0 when it has no track; that is not a heading.
         'heading': heading if heading else None,
         'source': 'ground',
+        'fix_at': fix_at,
     }
+
+
 try:
     from timezonefinder import TimezoneFinder
     _tf = TimezoneFinder()
@@ -504,13 +547,30 @@ class UserTracker:
 
         aircraft_id = aircraft_data['icao24']
         callsign = aircraft_data['callsign']
-        on_ground = aircraft_data['on_ground']
 
         # Calculate distance
         if aircraft_data['latitude'] is None or aircraft_data['longitude'] is None:
             return notifications
 
         airspace = self.config['airspace']
+        known = self.aircraft_state.get(aircraft_id, {})
+        fix = _fix(aircraft_data, airspace)
+        last_fix = known.get('fix')
+        if (last_fix is not None and fix.at is not None and last_fix.at is not None
+                and (last_fix.at - fix.at).total_seconds() > OLDER_FIX_SECONDS):
+            return notifications
+        # The same position read again (a source repeats its last one for up
+        # to a minute) is no news either. Its age keeps counting.
+        if (last_fix is not None and not fix.says_ground and known.get('on_ground') is not None
+                and (known.get('latitude'), known.get('longitude')) == (aircraft_data['latitude'], aircraft_data['longitude'])
+                and fix.at is not None and last_fix.at is not None
+                and (fix.at - last_fix.at).total_seconds() <= OLDER_FIX_SECONDS):
+            known['last_update'] = datetime.now()
+            return notifications
+        on_ground = flight_phase.is_on_ground(fix, known.get('on_ground'), last_fix, known.get('ground_pending'))
+        # A ground report not believed yet: the next position settles it.
+        ground_pending = (known.get('ground_pending') or fix.at) if fix.says_ground and not on_ground else None
+
         distance_nm = self.haversine_distance(
             airspace['center_lat'], airspace['center_lon'],
             aircraft_data['latitude'], aircraft_data['longitude']
@@ -518,9 +578,9 @@ class UserTracker:
 
         in_horizontal = distance_nm <= float(airspace['radius_nm'])
 
-        # Check altitude — adsb.lol returns alt_baro already in feet
+        # Check altitude, in feet
         altitude_msl_ft_raw = aircraft_data['baro_altitude']
-        field_elev = float(airspace['field_elevation_ft_msl']) if airspace['field_elevation_ft_msl'] else 0
+        field_elev = _field_elevation(airspace)
         if on_ground or altitude_msl_ft_raw is None:
             altitude_agl_ft = 0
             altitude_msl_ft = field_elev
@@ -542,6 +602,15 @@ class UserTracker:
         # Get previous state
         was_in_airspace = self.aircraft_state.get(aircraft_id, {}).get('in_airspace', False)
         was_on_ground = self.aircraft_state.get(aircraft_id, {}).get('on_ground', None)
+
+        # A landing was called while it was unheard, and here it is still on
+        # its way in: not a takeoff, it had just not landed yet.
+        called_at = known.get('unheard_landing_at')
+        if (was_on_ground and not on_ground and called_at is not None and fix.at is not None
+                and flight_phase.still_on_final(fix, last_fix, (fix.at - called_at).total_seconds())):
+            was_on_ground = False
+            known['landing_was_early'] = True
+            known['landed'] = False
 
         # Distance alerts (approaching only) - SEQUENTIAL ZONE CROSSING
         if not on_ground:
@@ -569,7 +638,6 @@ class UserTracker:
             # Smallest configured distance triggers landing detection
             min_distance = min(alert_distances) if alert_distances else 2.0
 
-            ALERT_BUFFER_NM = 0.9
             if prev_distance is not None:
                 for alert_distance in alert_distances:
                     alert_key = dist_key(alert_distance)
@@ -577,12 +645,12 @@ class UserTracker:
                     # Fire when crossing INTO this alert's zone (threshold extended by buffer).
                     # Each alert only fires for its own crossing — inner alerts don't fire for outer zones.
                     crossed_with_buffer = (
-                        prev_distance > (alert_distance + ALERT_BUFFER_NM) and
-                        distance_nm <= (alert_distance + ALERT_BUFFER_NM)
+                        prev_distance > (alert_distance + RING_BUFFER_NM) and
+                        distance_nm <= (alert_distance + RING_BUFFER_NM)
                     )
                     # A ring crossed earlier but held back by the approach
                     # filter, and the aircraft is still inside it.
-                    still_waiting = alert_key in pending and distance_nm <= (alert_distance + ALERT_BUFFER_NM)
+                    still_waiting = alert_key in pending and distance_nm <= (alert_distance + RING_BUFFER_NM)
 
                     if (crossed_with_buffer or still_waiting) and alert_key not in self.distance_alerts_sent[aircraft_id]:
                         # Bigger rings only for an aircraft heading at the field:
@@ -662,8 +730,7 @@ class UserTracker:
 
 
         # Takeoff: was on ground, now airborne.
-        # Guard against stale on_ground flags from the API — if the flag flips while
-        # the aircraft is already well above field elevation, it's not a real takeoff event.
+        # First heard again well above the field, it took off some time ago.
         if was_on_ground is True and on_ground is False and altitude_agl_ft <= 1500:
             # A departure is not an arrival: the rings it took off inside stay
             # quiet until it has been well outside them again. Without this, a
@@ -672,7 +739,7 @@ class UserTracker:
             sent = self.distance_alerts_sent.setdefault(aircraft_id, set())
             for d in rings:
                 d = float(d)
-                if distance_nm <= d + 0.9:
+                if distance_nm <= d + RING_BUFFER_NM:
                     sent.add(f"{int(d) if d == int(d) else d}nm")
                     self.pending_alerts.get(aircraft_id, set()).discard(f"{int(d) if d == int(d) else d}nm")
             # A new flight: rings that fired on the way in no longer wait out
@@ -699,6 +766,11 @@ class UserTracker:
         # of its chosen other airports (event_field).
         report, field = (self.event_field(aircraft_data['latitude'], aircraft_data['longitude'])
                          if was_on_ground is False and on_ground else (False, None))
+        if (report and known.get('landing_was_early') and called_at is not None and fix.at is not None
+                and (fix.at - called_at).total_seconds() <= flight_phase.SAME_LANDING_SECONDS):
+            report = False      # the landing already called, a little early
+        if was_on_ground is False and on_ground:
+            known['landing_was_early'] = False
         if report:
             if self.should_notify('landing', aircraft_id):
                 notifications.append({
@@ -721,9 +793,13 @@ class UserTracker:
         self.aircraft_state[aircraft_id].update({
             'in_airspace': in_airspace,
             'on_ground': on_ground,
+            'ground_pending': ground_pending,
+            'landed_unheard': False,
             'last_update': datetime.now(),
-            'consecutive_missing': 0,
-            'missing_since': None,
+            'fix': fix,
+            # The position before this one (the same one read again is not it).
+            'fix_before': (last_fix if last_fix is None or last_fix.at != fix.at
+                           and abs((fix.at - last_fix.at).total_seconds()) >= 2 else known.get('fix_before')),
             'latitude': aircraft_data['latitude'],
             'longitude': aircraft_data['longitude'],
             'altitude_agl': altitude_agl_ft,
@@ -733,6 +809,37 @@ class UserTracker:
         })
 
         return notifications
+
+    def landed_unheard(self, aircraft_id: str, network_down_at: Optional[datetime] = None) -> List[dict]:
+        """A landing for an aircraft last heard on its way in and not since
+        (flight_phase.has_landed_unheard), once. It is then on the ground as
+        far as the next takeoff is concerned. Time with no network answering
+        does not count: every aircraft would look lost."""
+        state = self.aircraft_state.get(aircraft_id) or {}
+        fix = state.get('fix')
+        if fix is None or fix.at is None or state.get('on_ground') is not False:
+            return []
+        now = datetime.utcnow()
+        since = max(fix.at, network_down_at) if network_down_at is not None else fix.at
+        if not flight_phase.has_landed_unheard(fix, state.get('fix_before'), (now - since).total_seconds()):
+            return []
+        report, field = self.event_field(state.get('latitude'), state.get('longitude'))
+        same = (state.get('landing_was_early') and state.get('unheard_landing_at') is not None
+                and (now - state['unheard_landing_at']).total_seconds() <= flight_phase.SAME_LANDING_SECONDS)
+        state.update(on_ground=True, landed=True, landed_unheard=True, landing_was_early=False)
+        if not same:
+            state['unheard_landing_at'] = now
+        if not report or same or not self.should_notify('landing', aircraft_id):
+            return []
+        return [{
+            **({'airport': field} if field else {}),
+            'type': 'landing',
+            'tail': self.aircraft_to_track.get(aircraft_id),
+            'distance': fix.nm,
+            'altitude': state.get('altitude_msl', 0),
+            'heading': state.get('heading') or 0,
+            'time': datetime.now(),
+        }]
 
 
 class CloudAircraftTracker:
@@ -932,6 +1039,7 @@ class CloudAircraftTracker:
         60 s, whatever the cycle."""
         import time as _time
         last_save = last_escalation = 0.0
+        pressure_task = None
         while self.running:
             started = _time.monotonic()
             try:
@@ -941,6 +1049,11 @@ class CloudAircraftTracker:
                     _save_flight_trails()
                     coverage.flush(SessionLocal)
                 heard.flush(SessionLocal)
+                if pressure_task is None or pressure_task.done():
+                    # On the side: tracking never waits for the weather.
+                    pressure_task = asyncio.create_task(pressure.refresh([
+                        (t.config['airspace']['center_lat'], t.config['airspace']['center_lon'])
+                        for t in list(self.user_trackers.values())]))
                 if started - last_escalation >= 60:
                     last_escalation = started
                     await self.run_escalation_check()
@@ -1195,6 +1308,8 @@ class CloudAircraftTracker:
         # their own aircraft without them.
         icao_lookup, adsb_ok = await self.fetch_network(sorted(all_icaos))
         cycle_at = datetime.utcnow()
+        if not adsb_ok:
+            self._network_down_at = cycle_at
 
         # Iterate a snapshot — request handlers mutate user_trackers across the
         # awaits below, which would otherwise raise "dictionary changed size
@@ -1207,7 +1322,6 @@ class CloudAircraftTracker:
                 # its range, adsb.lol covers the aircraft.
                 gs_positions, gs_at = _gs.fresh_ground_positions(str(user_id))
 
-                seen_icao24 = set()
                 for icao24 in list(tracker.aircraft_to_track):
                     tail = tracker.aircraft_to_track[icao24]
                     ground_fix = _fresh_ground_fix(gs_positions.get(icao24))
@@ -1218,8 +1332,6 @@ class CloudAircraftTracker:
                         heard.note_network(icao24, adsb)
                     if ground_fix is None and adsb is None:
                         continue
-                    seen_icao24.add(icao24)
-
                     from_adsb = _aircraft_from_adsb(icao24, tail, adsb, tracker.config['airspace']) if adsb is not None else None
                     # The flight so far, for the Live Map's trail. The
                     # receiver's own fixes are added as they arrive.
@@ -1237,68 +1349,33 @@ class CloudAircraftTracker:
                     if ground_fix is None:
                         aircraft_dict = from_adsb
                     else:
-                        aircraft_dict = _aircraft_from_ground(icao24, tail, ground_fix)
-                        # Landings and takeoffs follow adsb.lol whenever it has a
-                        # recent fix, exactly as before the receiver was used
-                        # here: that is what reports each lap of pattern work.
-                        # The receiver decides only when adsb.lol has lost the
-                        # aircraft (low, close to the field).
+                        aircraft_dict = _aircraft_from_ground(icao24, tail, ground_fix, tracker.config['airspace'])
+                        # Landings and takeoffs follow the network while its fix
+                        # is recent and about as new as the receiver's: that is
+                        # what reports each lap of pattern work. The receiver
+                        # decides when the network has lost the aircraft (low,
+                        # close to the field) or is behind.
                         seen_pos = adsb.get('seen_pos') if adsb is not None else None
-                        if from_adsb is not None and seen_pos is not None and seen_pos <= ADSB_FRESH_SECONDS:
-                            aircraft_dict['on_ground'] = from_adsb['on_ground']
-                            aircraft_dict['baro_altitude'] = from_adsb['baro_altitude']
+                        if (from_adsb is not None and seen_pos is not None and seen_pos <= ADSB_FRESH_SECONDS
+                                and (aircraft_dict['fix_at'] - from_adsb['fix_at']).total_seconds() <= OLDER_FIX_SECONDS):
+                            for k in ('says_ground', 'baro_altitude', 'altitude_corrected', 'velocity'):
+                                aircraft_dict[k] = from_adsb[k]
 
                     notifications = await tracker.check_and_notify(aircraft_dict)
                     notifications = self._drop_recent_repeats(user_id, notifications)
                     if notifications and not tracker.in_quiet_hours():
                         await self.send_notifications(user_id, notifications)
 
-                # Signal loss detection — tracked aircraft neither source has.
-                # Skipped when adsb.lol could not be asked: every aircraft would
-                # look lost, and one last seen close in would "land".
-                for icao24, tail in tracker.aircraft_to_track.items():
-                    if not adsb_ok:
-                        break
-                    if icao24 not in seen_icao24 and icao24 in tracker.aircraft_state:
-                        state = tracker.aircraft_state[icao24]
-                        missing = state.get('consecutive_missing', 0) + 1
-                        state['consecutive_missing'] = missing
-                        if missing == 1 or not state.get('missing_since'):
-                            state['missing_since'] = datetime.now()
-                        missing_s = (datetime.now() - state['missing_since']).total_seconds()
-
-                        # Lost from sight on short final: last seen inside 2 nm and low,
-                        # then missing for LOST_LANDING_SECONDS, so it has landed below
-                        # coverage. It used to be "inside 5 nm, any height, 2 polls",
-                        # which called a landing whenever an aircraft 3-5 nm out at
-                        # pattern height dropped out of coverage for a minute.
-                        if (state.get('last_distance', 999) < LOST_LANDING_NM
-                                and (state.get('altitude_agl') if state.get('altitude_agl') is not None else 9999) <= LOST_LANDING_AGL_FT
-                                and not state.get('on_ground', False)
-                                and not state.get('landed', False)
-                                and missing_s >= LOST_LANDING_SECONDS):
-                            # Check NotificationLog to avoid double-firing if GS already sent
-                            from models import NotificationLog
-                            _db = SessionLocal()
-                            try:
-                                recent = _db.query(NotificationLog).filter(
-                                    NotificationLog.user_id == user_id,
-                                    NotificationLog.aircraft_tail == tail,
-                                    NotificationLog.alert_type == 'landing',
-                                    NotificationLog.sent_at >= datetime.utcnow() - timedelta(minutes=5),
-                                ).first()
-                            finally:
-                                _db.close()
-                            if tracker.should_notify('landing', icao24) and not tracker.in_quiet_hours() and not recent:
-                                notifications = [{
-                                    'type': 'landing',
-                                    'tail': tail,
-                                    'distance': state.get('last_distance', 0),
-                                    'altitude': state.get('altitude_msl', 0),
-                                    'time': datetime.now()
-                                }]
-                                await self.send_notifications(user_id, notifications)
-                                state['landed'] = True
+                # Lost from sight on the way in: landed below coverage. Judged
+                # by when it was last heard, whether or not a source still
+                # repeats that old position. Skipped when the network could
+                # not be asked: every aircraft would look lost.
+                if adsb_ok:
+                    for icao24 in list(tracker.aircraft_to_track):
+                        notifications = self._drop_recent_repeats(
+                            user_id, tracker.landed_unheard(icao24, getattr(self, '_network_down_at', None)))
+                        if notifications and not tracker.in_quiet_hours():
+                            await self.send_notifications(user_id, notifications)
 
             except Exception as e:
                 import traceback
@@ -2028,7 +2105,7 @@ class CloudAircraftTracker:
         if not tracker:
             return []
 
-        field_elev = float(tracker.config['airspace'].get('field_elevation_ft_msl', 0))
+        field_elev = _field_elevation(tracker.config['airspace'])
         center_lat = float(tracker.config['airspace']['center_lat'])
         center_lon = float(tracker.config['airspace']['center_lon'])
 
@@ -2136,7 +2213,11 @@ class CloudAircraftTracker:
                     fix_nm is not None and OFF_FIELD_NM < fix_nm <= LANDED_UNSEEN_NM
                     and isinstance(speed, (int, float)) and speed >= ON_FINAL_KT
                 )
-                if not (on_final and unheard >= LANDED_CALLED_SECONDS):
+                # Or the landing was called while it was unheard: same thing,
+                # however close in it was.
+                unseen = (entry.get('source') == 'cloud'
+                          and bool(tracker.aircraft_state.get(entry['icao24'], {}).get('landed_unheard')))
+                if not ((on_final or unseen) and unheard >= LANDED_CALLED_SECONDS):
                     continue
                 entry.update({
                     'status': 'on_ground', 'is_approaching': False, 'velocity_kts': 0,

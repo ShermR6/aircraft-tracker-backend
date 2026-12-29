@@ -363,14 +363,14 @@ def test_tracker_heading_list_allows_either_runway():
     assert ut.config["airspace"]["approach_runway_headings"] == [180.0, 0.0]
     # South of the field flying north: inbound, and lined up with runway 0.
     asyncio.run(ut.check_and_notify(_track(-12, 0)))
-    fired = asyncio.run(ut.check_and_notify(_track(-10.5, 0)))
+    fired = asyncio.run(ut.check_and_notify(_track(-10.2, 0)))
     assert [n["type"] for n in fired] == ["10nm"]
 
 
 def test_tracker_heading_list_still_rejects_a_crossing_track():
     ut = _load_tracker([180, 0])
     asyncio.run(ut.check_and_notify(_track(12, 90)))
-    assert asyncio.run(ut.check_and_notify(_track(10.5, 90))) == []
+    assert asyncio.run(ut.check_and_notify(_track(10.2, 90))) == []
 
 
 def test_send_notifications_honours_routing(monkeypatch):

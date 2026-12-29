@@ -6,6 +6,7 @@ Drives the real tracker cycle (track_all_users) with a fake adsb.lol and the
 throwaway database from test_api_integration.
 """
 import asyncio
+from dataclasses import replace
 from datetime import datetime, timedelta
 
 import test_api_integration as api
@@ -74,6 +75,7 @@ def _setup(monkeypatch, rings=(15, 10, 5, 2), corridor=None, away=False, away_ai
     asyncio.run(main.tracker.update_user_aircraft(UID, db))
 
     ADSB.update(fail=False, ac=[])
+    main.tracker._network_down_at = None
     _gs.ground_positions.pop(UID, None)
     _gs.ground_positions_at.pop(UID, None)
     monkeypatch.setattr(tracker_mod.aiohttp, "ClientSession", _Session)
@@ -121,6 +123,12 @@ def ground_at(nm, speed=90, on_ground=False, heading=180, age_s=2):
 def ground_gone():
     _gs.ground_positions.pop(UID, None)
     _gs.ground_positions_at.pop(UID, None)
+
+
+def last_heard(seconds_ago):
+    """The aircraft's last position was heard this long ago."""
+    state = main.tracker.user_trackers[UID].aircraft_state[ICAO]
+    state["fix"] = replace(state["fix"], at=datetime.utcnow() - timedelta(seconds=seconds_ago))
 
 
 def cycle():
@@ -237,6 +245,7 @@ def test_a_long_absence_re_arms_every_ring(monkeypatch):
     adsb_gone()
     state = main.tracker.user_trackers[UID].aircraft_state[ICAO]
     state["last_update"] = datetime.now() - timedelta(minutes=45)
+    last_heard(45 * 60)
     state["last_distance"] = 12.0               # last seen outside, back after a long time
     minutes_pass(45)
     sent.clear()
@@ -352,11 +361,10 @@ def test_lost_from_sight_on_short_final_is_a_landing(monkeypatch):
     adsb_gone()
     cycle(); cycle(); cycle()
     assert "landing" not in sent       # three quick polls is not enough: it is time, not polls
-    state = main.tracker.user_trackers[UID].aircraft_state[ICAO]
-    state["missing_since"] -= timedelta(seconds=60)
+    last_heard(60)
     cycle()
     assert "landing" not in sent       # missing about 60 s
-    state["missing_since"] -= timedelta(seconds=35)
+    last_heard(95)
     cycle()
     assert sent.count("landing") == 1  # missing 95 s: landed below coverage
 
@@ -412,9 +420,9 @@ def test_working_an_area_near_the_15_nm_ring_alerts_once(monkeypatch):
 def test_crossing_a_ring_sideways_waits_until_it_turns_in(monkeypatch):
     sent = _setup(monkeypatch, rings=(10, 2))
     adsb_at(11.5, track=90); cycle()
-    adsb_at(10.5, track=90); cycle()                      # inside 10.9, heading east: not inbound
+    adsb_at(10.2, track=90); cycle()                      # inside 10.3, heading east: not inbound
     assert sent == []
-    adsb_at(10.2, track=200); cycle()                     # turned toward the field
+    adsb_at(10.1, track=200); cycle()                     # turned toward the field
     assert sent == ["10nm"]
 
 
@@ -574,7 +582,7 @@ def test_live_map_agrees_with_a_landing_the_alert_rule_called(monkeypatch):
         adsb_at(nm, alt=1000 if nm < 2 else 2000, gs=75); cycle()
     adsb_gone()
     cycle()
-    main.tracker.user_trackers[UID].aircraft_state[ICAO]["missing_since"] -= timedelta(seconds=95)
+    last_heard(95)
     cycle()
     assert sent.count("landing") == 1
     _unheard_for(90)
@@ -610,11 +618,12 @@ def test_live_map_does_not_leave_a_stale_fix_on_final_on_the_ground_there(monkey
     _gs.ground_last_fix.pop(UID, None)
     for nm in (12, 4):
         adsb_at(nm, alt=2000, gs=90); cycle()
-    ADSB["ac"] = [{"hex": ICAO, "lat": _north(1.4), "lon": LON0, "alt_baro": 643, "gs": 71, "track": 180, "seen_pos": 40}]
-    cycle()
+    adsb_at(1.4, alt=643, gs=71); cycle()
     adsb_gone()
+    last_heard(40); cycle()
     row = _live()
-    assert row["on_ground"] is True and row["latitude"] is not None, "just heard: not cleared yet"
+    assert row["on_ground"] is False and row["latitude"] is not None, "40 s unheard on final is not a landing"
+    last_heard(95); cycle()
     _unheard_for(90)
     row = _live()
     assert row["on_ground"] is True and row["latitude"] is None and row["velocity_kts"] == 0
