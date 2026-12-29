@@ -274,6 +274,30 @@ def test_an_arrival_is_noted_with_the_wind_and_nothing_about_whose(fly, monkeypa
     assert not {"tail", "owner", "user_id", "icao24"} & set(ArrivalEta.__table__.columns.keys())
 
 
+def test_one_bad_record_does_not_hold_up_the_others(monkeypatch):
+    import eta
+    from models import ArrivalEta
+    good = dict(at=T0, field="KDTO", ring="5nm", nm=5.0, speed_kt=95, eta_min=4.4, actual_min=4.6)
+    monkeypatch.setattr(eta, "_pending", [dict(good), dict(good, ring=None), dict(good, nm=2.0)])
+    monkeypatch.setattr(eta, "_last_prune", None)
+    api._db_mod.Base.metadata.create_all(api._engine)
+    api._shared.query(ArrivalEta).delete(); api._shared.commit()
+    eta.flush(api._SessionLocal)
+    assert sorted(r.nm for r in api._shared.query(ArrivalEta)) == [2.0, 5.0] and eta._pending == []
+
+
+@pytest.mark.parametrize("speed", [float("nan"), float("inf"), -5, 10 ** 400, "fast", True, [1]])
+def test_a_nonsense_speed_is_no_speed(speed):
+    import eta
+    import ground_state
+    assert eta.shown(5, speed) == eta.shown(5, None)
+    state = {}
+    eta.note(state, T0, "KDTO", "5nm", 5.0, speed, 4.0, None, (None, float("nan"), None))
+    assert state["eta_notes"][0]["speed_kt"] is None and state["eta_notes"][0]["wind_kt"] is None
+    fix = ground_state.clean_positions({"abc123": {"lat": 33.2, "lon": "-97.2", "speed": speed, "heading": 180}, "x": 5})
+    assert fix == {"abc123": {"lat": 33.2, "lon": -97.2, "speed": None, "heading": 180}}
+
+
 # ── the receiver ─────────────────────────────────────────────────────────────
 
 def test_a_receiver_calling_a_slow_final_ground_is_not_believed(monkeypatch):

@@ -1189,6 +1189,7 @@ async def ground_positions_post(
     body = await request.json()
     positions = body.get("positions", {})
     if isinstance(positions, dict):
+        positions = _gs.clean_positions(positions)
         now = datetime.utcnow()
         _gs.ground_positions[str(current_user.id)] = positions
         _gs.ground_positions_at[str(current_user.id)] = now

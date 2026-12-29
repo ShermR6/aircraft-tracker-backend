@@ -37,6 +37,34 @@ def is_ground_station_online(user_id_str: str) -> bool:
     return (datetime.utcnow() - last_seen).total_seconds() < GROUND_STATION_TIMEOUT_SECONDS
 
 
+# What a receiver may send for each number; anything else becomes None.
+NUMBER_RANGES = {"lat": (-90, 90), "lon": (-180, 180), "altitude": (-2000, 100000), "alt_baro": (-2000, 100000),
+                 "speed": (0, 2000), "heading": (-360, 360)}
+
+
+def clean_positions(positions: dict) -> dict:
+    """A receiver's batch with every number checked: finite and possible, or
+    None. It goes on to alerts, the map and the database."""
+    out = {}
+    for icao, fix in positions.items():
+        if not isinstance(fix, dict):
+            continue
+        fix = dict(fix)
+        for k, (low, high) in NUMBER_RANGES.items():
+            v = fix.get(k)
+            if v is None:
+                continue
+            if isinstance(v, str):
+                try:
+                    v = float(v)
+                except ValueError:
+                    v = None
+            ok = isinstance(v, (int, float)) and not isinstance(v, bool) and low <= v <= high     # NaN fails both
+            fix[k] = v if ok else None
+        out[icao] = fix
+    return out
+
+
 def fix_time(fix: dict, default: datetime) -> datetime:
     """When the receiver heard this position: its own `updated_at` (agents
     3.8+ give each aircraft its real time), else when the batch arrived."""

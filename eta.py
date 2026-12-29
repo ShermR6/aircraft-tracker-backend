@@ -24,9 +24,17 @@ _pending: List[dict] = []
 _last_prune: Optional[datetime] = None
 
 
+def _number(v, low: float, high: float) -> Optional[float]:
+    """v as a float if it is a finite number within the range, else None."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not low <= v <= high:
+        return None
+    return float(v)
+
+
 def minutes(distance_nm: float, speed_kt: Optional[float]) -> float:
     """Minutes to landing from `distance_nm` out."""
-    speed = max(float(speed_kt), MIN_KT) if speed_kt else SPEED_IF_UNKNOWN_KT
+    speed_kt = _number(speed_kt, 0, 2000)
+    speed = max(speed_kt, MIN_KT) if speed_kt else SPEED_IF_UNKNOWN_KT
     straight = max(distance_nm, 0.0) / speed * 60
     still_to_do = (straight - NONE_UNDER_MINUTES) / (FULL_FROM_MINUTES - NONE_UNDER_MINUTES)
     return straight + LINING_UP_MINUTES * min(max(still_to_do, 0.0), 1.0)
@@ -39,10 +47,11 @@ def shown(distance_nm: float, speed_kt: Optional[float]) -> int:
 def note(state: dict, at: datetime, field: str, ring: str, distance_nm: float, speed_kt, eta_min: float,
          category: Optional[str], wind) -> None:
     """Remember an ETA until the aircraft lands."""
-    direction, kt, gust = wind or (None, None, None)
+    direction, kt, gust = (_number(v, 0, 400) for v in (wind or (None, None, None)))
+    speed_kt = _number(speed_kt, 0, 2000)
     state.setdefault('eta_notes', []).append(dict(
         at=at, field=(field or '')[:8], ring=ring[:8], nm=round(distance_nm, 2),
-        speed_kt=None if speed_kt is None else round(float(speed_kt)), eta_min=round(eta_min, 1),
+        speed_kt=None if speed_kt is None else round(speed_kt), eta_min=round(eta_min, 1),
         category=(category or None) and str(category)[:4], wind_dir=direction, wind_kt=kt, gust_kt=gust))
 
 
@@ -63,17 +72,22 @@ def flush(db_factory) -> None:
         return
     try:
         from models import ArrivalEta
+        batch = _pending[:]
+        _pending.clear()               # a row that cannot be saved is not tried for ever
         db = db_factory()
         try:
-            for r in _pending:
-                db.add(ArrivalEta(**r))
+            for r in batch:            # each by itself: a bad one costs only itself
+                try:
+                    db.add(ArrivalEta(**r))
+                    db.commit()
+                except Exception as e:
+                    db.rollback()
+                    print(f"One arrival ETA not saved: {type(e).__name__}")
             if prune:
+                _last_prune = now
                 db.query(ArrivalEta).filter(ArrivalEta.at < now - timedelta(days=KEEP_DAYS)).delete()
-            db.commit()
-            _pending.clear()
-            _last_prune = now
+                db.commit()
         finally:
             db.close()
     except Exception as e:
         print(f"Arrival ETAs not saved: {type(e).__name__}: {e}")
-        _last_prune = now
