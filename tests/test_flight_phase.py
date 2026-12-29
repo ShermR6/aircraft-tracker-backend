@@ -261,9 +261,9 @@ def test_an_arrival_is_noted_with_the_wind_and_nothing_about_whose(fly, monkeypa
     from models import ArrivalEta
     monkeypatch.setattr(eta, "_pending", [])
     monkeypatch.setattr(eta, "_last_prune", None)
-    pts = final((10, 6, 1500, 95), (30, 5.1, 1400, 95), (120, 2.6, 800, 90), (140, 2.1, 600, 85), (170, 1.3, 280, 75),
-                (190, 0.8, 40, 68))
-    fly(pts, until=200, wind=(180.0, 12.0, 18.0), kind={"category": "A1"})
+    pts = final((10, 8.2, 1800, 95), (50, 7.2, 1700, 95), (90, 6, 1500, 95), (110, 5.1, 1400, 95), (200, 2.6, 800, 90),
+                (220, 2.1, 600, 85), (250, 1.3, 280, 75), (270, 0.8, 40, 68))
+    fly(pts, until=280, wind=(180.0, 12.0, 18.0), kind={"category": "A1"})
     api._db_mod.Base.metadata.create_all(api._engine)
     api._shared.query(ArrivalEta).delete(); api._shared.commit()
     eta.flush(api._SessionLocal)

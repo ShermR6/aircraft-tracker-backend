@@ -11,7 +11,7 @@ the airports in the 3 x 3 degrees around the position.
 import json
 import os
 import re
-from math import asin, cos, radians, sin, sqrt
+from math import asin, atan2, cos, degrees, radians, sin, sqrt
 from typing import Optional
 
 AT_AIRPORT_NM = 3.0
@@ -40,6 +40,12 @@ def _nm(lat1, lon1, lat2, lon2) -> float:
     lat1, lon1, lat2, lon2 = map(radians, (lat1, lon1, lat2, lon2))
     a = sin((lat2 - lat1) / 2) ** 2 + cos(lat1) * cos(lat2) * sin((lon2 - lon1) / 2) ** 2
     return 3440.065 * 2 * asin(sqrt(a))
+
+
+def _bearing(lat1, lon1, lat2, lon2) -> float:
+    lat1, lon1, lat2, lon2 = map(radians, (lat1, lon1, lat2, lon2))
+    return degrees(atan2(sin(lon2 - lon1) * cos(lat2),
+                         cos(lat1) * sin(lat2) - sin(lat1) * cos(lat2) * cos(lon2 - lon1))) % 360
 
 
 def is_known(ident) -> bool:
@@ -99,3 +105,38 @@ def nearest_airport(lat, lon, within_nm: float = AT_AIRPORT_NM) -> Optional[str]
                 if d <= best_nm:
                     best, best_nm = ident, d
     return best
+
+
+def heading_to_another(lat, lon, track, alt_ft, rate_fpm, home_lat, home_lon, code=None) -> bool:
+    """Whether an aircraft is going to an airport other than the one at home:
+    low beside it, or coming down on a line to it, and nearer to it than home."""
+    if alt_ft is None:
+        return False
+    to_home = _nm(lat, lon, home_lat, home_lon)
+    if to_home > 4.0:
+        beside = details(nearest_airport(lat, lon))
+        if (beside and beside["elevation_ft"] is not None and (beside["half_nm"] or 0) >= 0.25
+                and alt_ft - beside["elevation_ft"] <= 1200
+                and _nm(beside["lat"], beside["lon"], home_lat, home_lon) >= 2.5):
+            return True
+    if track is None or rate_fpm is None or rate_fpm > -200 or not 3.0 < to_home <= 25.0:
+        return False
+    home = at_field(home_lat, home_lon, code) or {}
+    runway = max(0.35, 0.6 * (home.get("half_nm") or 0.5))      # one its size, not a strip on the way
+    grid, la, lo = _load(), int(lat // 1), int(lon // 1)
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            for ident, alat, alon in grid.get((la + dy, lo + dx), ()):
+                if abs(alat - lat) > to_home / 60:
+                    continue
+                there = details(ident)
+                if (there["half_nm"] or 0) < runway or there["elevation_ft"] is None:
+                    continue
+                nm = _nm(lat, lon, alat, alon)
+                if not 1.0 < nm < to_home - 1 or _nm(alat, alon, home_lat, home_lon) < 3:
+                    continue
+                height = alt_ft - there["elevation_ft"]
+                off = abs((track - _bearing(lat, lon, alat, alon) + 180) % 360 - 180)
+                if off <= 12 and 150 * nm <= height <= 400 * nm + 300:
+                    return True
+    return False

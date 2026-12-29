@@ -59,24 +59,35 @@ def test_a_parked_aircraft_still_reports_its_takeoff_and_no_ring(monkeypatch):
 def test_an_arrival_across_a_restart_gets_each_alert_once(monkeypatch):
     sent = g._setup(monkeypatch, rings=(10, 5, 2))
     for nm in (12, 9.8):
-        g.adsb_at(nm); g.cycle()
+        g.adsb_at(nm); g.cycle(after=60)
     restart()
     for nm in (9.5, 5.5, 4.9):
-        g.adsb_at(nm); g.cycle()
+        g.adsb_at(nm); g.cycle(after=60)
     restart()
     for nm in (4.6, 1.8):
-        g.adsb_at(nm, alt=1500, gs=80); g.cycle()
-    g.adsb_at(0.2, alt="ground", gs=40); g.cycle()
+        g.adsb_at(nm, alt=1500, gs=80); g.cycle(after=60)
+    g.adsb_at(0.2, alt="ground", gs=40); g.cycle(after=60)
     assert sent == ["10nm", "5nm", "2nm", "landing"]
 
 
 def test_a_ring_crossed_during_the_restart_still_fires(monkeypatch):
     sent = g._setup(monkeypatch, rings=(10, 5, 2))
     for nm in (12, 9.8, 5.6):
-        g.adsb_at(nm); g.cycle()
+        g.adsb_at(nm); g.cycle(after=60)
     restart()
-    g.adsb_at(4.8); g.cycle()
+    g.adsb_at(4.8); g.cycle(after=60)
     assert sent == ["10nm", "5nm"]
+
+
+def test_the_status_and_its_clock_survive_a_restart(monkeypatch):
+    """Heading in for 30 s before the restart and 20 s after it is 50 s."""
+    sent = g._setup(monkeypatch, rings=(10, 5, 2))
+    g.adsb_at(11.5); g.cycle()
+    g.adsb_at(10.6); g.cycle(after=30)
+    assert ut().aircraft_state[ICAO]["status"] == "away"
+    restart()
+    g.adsb_at(10.1); g.cycle(after=20)
+    assert ut().aircraft_state[ICAO]["status"] == "arriving" and sent == ["10nm"]
 
 
 def test_on_final_at_the_restart_is_not_landed_for_the_downtime(monkeypatch):

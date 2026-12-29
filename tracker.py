@@ -25,10 +25,12 @@ import flight_history
 import coverage
 import heard
 import airports
+import arrivals
 import eta
 import flight_phase
 import pressure
 import tracker_memory
+from arrivals import rearm_at
 from alert_rules import send_channels_for_tier, routed_integrations, approach_headings, heading_allowed
 from models import read_optional_column
 import orgs
@@ -65,14 +67,6 @@ def _is_safe_public_url(url: str) -> bool:
 
 from functools import lru_cache
 
-# Alerts: each ring is armed again once the aircraft is this far outside it.
-REARM_OUTSIDE_NM = 3.0
-REARM_OUTSIDE_FACTOR = 1.6
-# Rings of this size and up fire only for an aircraft heading roughly at the
-# field (within INBOUND_TRACK_DEG of the bearing to it). Smaller rings are
-# crossed on base and final turns, which point elsewhere.
-INBOUND_CHECK_FROM_NM = 5.0
-INBOUND_TRACK_DEG = 75.0
 # A ring that fired is not armed again within this many minutes unless the
 # aircraft has left all the rings (beyond rearm_at of the largest) or taken
 # off. N80896 on 28 Nov: crossed 5 nm at 11:46, was sent out to ~8.6 nm on
@@ -85,13 +79,6 @@ RING_REPEAT_MINUTES = 20
 # touch-and-goes at KGLE, 27 nm away. A spot this close to the field's
 # reference point is the field itself, whatever airport is nearer.
 AT_HOME_FIELD_NM = 1.5
-
-
-def rearm_at(ring_nm: float) -> float:
-    """How far out an aircraft must be seen before a ring can alert again:
-    well outside it, so working an area near a ring, or a wide pattern,
-    does not repeat its alert."""
-    return max(ring_nm + REARM_OUTSIDE_NM, ring_nm * REARM_OUTSIDE_FACTOR)
 
 
 def bearing_to(lat1, lon1, lat2, lon2) -> float:
@@ -728,6 +715,45 @@ class UserTracker:
             # Smallest configured distance triggers landing detection
             min_distance = min(alert_distances) if alert_distances else 2.0
 
+            # Arriving, departing or neither (arrivals.py): the ring alerts
+            # are for arrivals only.
+            state = self.aircraft_state.setdefault(aircraft_id, {})
+            sent = self.distance_alerts_sent[aircraft_id]
+            heard = ((fix.at or datetime.utcnow()) - datetime(1970, 1, 1)).total_seconds()
+            since_last = ((fix.at - last_fix.at).total_seconds()
+                          if last_fix is not None and last_fix.at is not None and fix.at is not None else None)
+            gap = since_last is not None and since_last > arrivals.GAP_SECONDS
+            agl_ft = None if altitude_msl_ft_raw is None else float(altitude_msl_ft_raw) - field_elev
+            trend = arrivals.note_height(state, heard, agl_ft)
+            track = aircraft_data.get('heading')
+            off_field = None
+            if track is not None:
+                to_field = bearing_to(aircraft_data['latitude'], aircraft_data['longitude'],
+                                      airspace['center_lat'], airspace['center_lon'])
+                off_field = abs((float(track) - to_field + 180) % 360 - 180)
+            if was_on_ground:
+                arrivals.on_ground(state)
+            may_alert = arrivals.update(
+                state, heard, distance_nm, prev_distance, off_field, agl_ft, fix.trusted,
+                aircraft_data.get('velocity'), trend, new=gap,
+                took_off=was_on_ground is True and distance_nm <= arrivals.NEAR_NM,
+                older=since_last is not None and since_last <= 0,
+                elsewhere=airports.heading_to_another(
+                    aircraft_data['latitude'], aircraft_data['longitude'], None if track is None else float(track),
+                    None if altitude_msl_ft_raw is None else float(altitude_msl_ft_raw), arrivals.rate_fpm(trend),
+                    float(airspace['center_lat']), float(airspace['center_lon']), self.config.get('airport_code')),
+                largest_nm=max(alert_distances, default=10.0))
+
+            quiet = arrivals.quiet_rings([d + RING_BUFFER_NM for d in alert_distances], distance_nm, prev_distance,
+                                         gap, fix.reach_nm + 0.5)
+            sent.update(dist_key(d) for d in alert_distances if d + RING_BUFFER_NM in quiet)
+
+            # Since when it has been outside each ring it is outside of.
+            outside = {} if gap else state.get('outside') or {}
+            state['outside'] = outside = {
+                dist_key(d): outside.get(dist_key(d), heard)
+                for d in alert_distances if distance_nm > d + RING_BUFFER_NM}
+
             if prev_distance is not None:
                 for alert_distance in alert_distances:
                     alert_key = dist_key(alert_distance)
@@ -738,22 +764,18 @@ class UserTracker:
                         prev_distance > (alert_distance + RING_BUFFER_NM) and
                         distance_nm <= (alert_distance + RING_BUFFER_NM)
                     )
-                    # A ring crossed earlier but held back by the approach
-                    # filter, and the aircraft is still inside it.
-                    still_waiting = alert_key in pending and distance_nm <= (alert_distance + RING_BUFFER_NM)
+                    # A ring crossed earlier but held back (not arriving, or
+                    # not lined up yet), and the aircraft is still inside it.
+                    if alert_key in outside:
+                        pending.discard(alert_key)
+                    still_waiting = alert_key in pending
 
-                    if (crossed_with_buffer or still_waiting) and alert_key not in self.distance_alerts_sent[aircraft_id]:
-                        # Bigger rings only for an aircraft heading at the field:
-                        # crossing one while working an area sideways to it is
-                        # not an arrival. Held, like the approach filter below,
-                        # so it fires if the aircraft turns in while inside.
-                        track = aircraft_data.get('heading')
-                        if alert_distance >= INBOUND_CHECK_FROM_NM and track is not None:
-                            to_field = bearing_to(aircraft_data['latitude'], aircraft_data['longitude'],
-                                                  airspace['center_lat'], airspace['center_lon'])
-                            if abs((float(track) - to_field + 180) % 360 - 180) > INBOUND_TRACK_DEG:
-                                pending.add(alert_key)
-                                continue
+                    if (crossed_with_buffer or still_waiting) and alert_key not in sent:
+                        # Held rather than dropped: it goes out if the
+                        # aircraft turns in while still inside the ring.
+                        if not may_alert:
+                            pending.add(alert_key)
+                            continue
 
                         # Approach corridor filter: not lined up with a runway
                         # yet. Hold the alert rather than drop it, so it fires
@@ -792,7 +814,8 @@ class UserTracker:
                             if larger_distances and all_crossed:
                                 self.aircraft_state.setdefault(aircraft_id, {})['landing_ready'] = True
 
-            # Each ring is armed again once the aircraft is seen 2 nm outside it.
+            # Each ring is armed again once the aircraft has been away from it
+            # (arrivals.been_away: well outside, or a little outside for a while).
             # Only re-arming them all beyond the largest ring missed every
             # alert on the next arrival after a local flight that stayed
             # inside it (out to 12 nm and back, with a 15 nm ring).
@@ -801,7 +824,7 @@ class UserTracker:
             # vector out and back is the same arrival.
             reset_distance = rearm_at(max(alert_distances)) if alert_distances else 12.0
             for d in alert_distances:
-                if distance_nm > rearm_at(d):
+                if arrivals.been_away(d, distance_nm, heard - outside.get(dist_key(d), heard)):
                     fired_at = self.last_notifications.get(f"{aircraft_id}_distance_{d}")
                     if (fired_at is not None and distance_nm <= reset_distance
                             and datetime.now() - fired_at < timedelta(minutes=RING_REPEAT_MINUTES)):
@@ -819,6 +842,9 @@ class UserTracker:
             self.aircraft_state[aircraft_id]['last_distance'] = distance_nm
             self.aircraft_state[aircraft_id]['max_distance'] = max_distance
 
+
+        if on_ground:
+            arrivals.on_ground(self.aircraft_state.setdefault(aircraft_id, {}))
 
         # Takeoff: was on ground, now airborne.
         # First heard again well above the field, it took off some time ago.

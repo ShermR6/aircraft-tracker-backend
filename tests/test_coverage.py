@@ -268,7 +268,7 @@ def test_cycle_uses_flyitaly_when_adsb_lol_refuses(monkeypatch):
     monkeypatch.setattr(tracker_mod, "FLYITALY_API_KEY", "fia_test")
     t.cycle()                                  # first seen outside the ring
     where["nm"] = 9
-    t.cycle()                                  # crosses 10 nm, on FlyItalyADSB alone
+    t.cycle(after=60)                          # crosses 10 nm, on FlyItalyADSB alone
     assert sent == ["10nm"]
 
 

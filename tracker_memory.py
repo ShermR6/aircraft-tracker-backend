@@ -1,7 +1,7 @@
 """What the tracker knows about each aircraft, kept through a restart.
 
 Whether an aircraft is on the ground, where it was last heard and which ring
-alerts it has had live in memory (UserTracker). A deploy used to wipe that: on
+alerts it has had, whether it is arriving (and since when) live in memory (UserTracker). A deploy used to wipe that: on
 29 Dec 2026 four parked aircraft took off after one with no takeoff alert, and
 one was told "2 nm" on its way out.
 
@@ -14,11 +14,12 @@ from dataclasses import asdict, fields
 from datetime import datetime, timedelta
 from typing import Dict, Optional
 
+import arrivals
 import flight_phase
 
 STATE_KEYS = ('in_airspace', 'on_ground', 'landed', 'landed_unheard', 'landing_was_early', 'unheard_landing_at',
               'ground_pending', 'last_update', 'fix', 'fix_before', 'category', 'type_code', 'latitude', 'longitude',
-              'last_distance', 'max_distance', 'altitude_agl', 'altitude_msl', 'velocity', 'heading')
+              'last_distance', 'max_distance', 'altitude_agl', 'altitude_msl', 'velocity', 'heading') + arrivals.STATE_KEYS
 FORGET_AFTER = timedelta(days=30)
 # Heard this long before the restart on its way in, and not since: it landed
 # while nothing was running. Known as landed, but too late to tell anyone.

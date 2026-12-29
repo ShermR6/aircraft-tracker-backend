@@ -131,7 +131,24 @@ def last_heard(seconds_ago):
     state["fix"] = replace(state["fix"], at=datetime.utcnow() - timedelta(seconds=seconds_ago))
 
 
-def cycle():
+def age(state, seconds):
+    """What is known about an aircraft, as it stands `seconds` later."""
+    for k in ("fix", "fix_before"):
+        if state.get(k) is not None:
+            state[k] = replace(state[k], at=state[k].at - timedelta(seconds=seconds))
+    for k in ("inbound_since", "turned_at", "gone_since"):
+        if k in state:
+            state[k] -= seconds
+    state["trend"] = [(t - seconds, h) for t, h in state.get("trend") or []]
+    state["outside"] = {k: t - seconds for k, t in (state.get("outside") or {}).items()}
+
+
+def cycle(after=0):
+    """A tracker cycle, `after` seconds on from the last one. An aircraft is
+    arriving only once it has headed in for 45 s."""
+    if after:
+        for state in main.tracker.user_trackers[UID].aircraft_state.values():
+            age(state, after)
     asyncio.run(main.tracker.track_all_users())
 
 
@@ -146,33 +163,33 @@ def minutes_pass(n=10):
 def test_rings_below_public_coverage_come_from_the_receiver(monkeypatch):
     sent = _setup(monkeypatch)
     for nm in (18, 14, 9):            # adsb.lol has it out here
-        adsb_at(nm); cycle()
+        adsb_at(nm); cycle(after=60)
     assert sent == ["15nm", "10nm"]
     adsb_gone()                        # dropped below public coverage
     for nm in (4.5, 1.5):
-        ground_at(nm); cycle()
+        ground_at(nm); cycle(after=60)
     assert sent == ["15nm", "10nm", "5nm", "2nm"]
-    ground_at(0.2, speed=20, on_ground=True); cycle()
+    ground_at(0.2, speed=20, on_ground=True); cycle(after=60)
     assert sent[-1] == "landing"
 
 
 def test_receiver_is_preferred_when_both_have_the_aircraft(monkeypatch):
     sent = _setup(monkeypatch, rings=(10, 2))
-    adsb_at(12); ground_at(12); cycle()
-    adsb_at(12)                        # adsb.lol is behind
-    ground_at(1.5); cycle()            # the receiver has it on short final
+    adsb_at(12, alt=1500); ground_at(12); cycle(after=60)
+    adsb_at(12, alt=1500)                        # adsb.lol is behind
+    ground_at(1.5); cycle(after=60)            # the receiver has it on short final
     assert sent == ["10nm", "2nm"]
 
 
 def test_adsb_failure_does_not_stop_the_receiver_or_fake_a_landing(monkeypatch):
     sent = _setup(monkeypatch, rings=(10, 2))
-    adsb_at(12); cycle()
-    adsb_at(3); cycle()                # last public sight 3 nm out, airborne
+    adsb_at(12); cycle(after=60)
+    adsb_at(3); cycle(after=60)                # last public sight 3 nm out, airborne
     ADSB["fail"] = True
     ground_gone()
     cycle(); cycle(); cycle()          # adsb.lol down: no "vanished near the field" landing
     assert "landing" not in sent
-    ground_at(1.0); cycle()            # the receiver still covers it
+    ground_at(1.0); cycle(after=60)            # the receiver still covers it
     assert sent == ["10nm", "2nm"]
 
 
@@ -189,13 +206,13 @@ def test_stale_receiver_positions_are_ignored(monkeypatch):
 def test_a_ring_re_arms_once_the_aircraft_is_well_outside_it(monkeypatch):
     sent = _setup(monkeypatch)
     for nm in (18, 14, 9, 4, 1.5):
-        adsb_at(nm); cycle()
+        adsb_at(nm, alt=2500 if nm > 2 else 1500); cycle(after=60)
     assert sent == ["15nm", "10nm", "5nm", "2nm"]
     sent.clear()
     minutes_pass()
     minutes_pass(15)                     # a local flight out to 17 nm and back takes a while
     for nm in (6, 17, 9, 4, 1.5):
-        adsb_at(nm); cycle()
+        adsb_at(nm, alt=2500 if nm > 2 else 1500); cycle(after=60)
     assert sent == ["10nm", "5nm", "2nm"]   # 15 nm re-arms only beyond 24 (1.6 x 15)
 
 
@@ -204,14 +221,14 @@ def test_an_extended_downwind_past_a_ring_does_not_repeat_it(monkeypatch):
     traffic, and "crossed 5 nm" again at 11:57."""
     sent = _setup(monkeypatch, rings=(10, 5, 2))
     for nm in (12, 9, 4.5):
-        adsb_at(nm, alt=1800, gs=95); cycle()
+        adsb_at(nm, alt=1800, gs=95); cycle(after=60)
     assert sent == ["10nm", "5nm"]
     minutes_pass(5)
     for nm in (6, 8.6):
-        adsb_at(nm, alt=1800, gs=95, track=0); cycle()      # extended downwind, outbound
+        adsb_at(nm, alt=1800, gs=95, track=0); cycle(after=60)      # extended downwind, outbound
     minutes_pass(6)
     for nm in (7, 4.5, 1.5):
-        adsb_at(nm, alt=1500, gs=85); cycle()               # back in for the runway
+        adsb_at(nm, alt=1500, gs=85); cycle(after=60)               # back in for the runway
     assert sent == ["10nm", "5nm", "2nm"]
 
 
@@ -220,10 +237,10 @@ def test_a_ring_passed_long_ago_can_fire_again(monkeypatch):
     arrival for good."""
     sent = _setup(monkeypatch, rings=(10, 5, 2))
     for nm in (12, 9, 4.5):
-        adsb_at(nm); cycle()
+        adsb_at(nm); cycle(after=60)
     minutes_pass(25)
     for nm in (8.6, 4.5):
-        adsb_at(nm); cycle()
+        adsb_at(nm); cycle(after=60)
     assert sent == ["10nm", "5nm", "5nm"]
 
 
@@ -241,7 +258,7 @@ def test_pattern_work_does_not_repeat_the_2_nm_alert(monkeypatch):
 def test_a_long_absence_re_arms_every_ring(monkeypatch):
     sent = _setup(monkeypatch, rings=(10, 2))
     for nm in (12, 9):
-        adsb_at(nm); cycle()
+        adsb_at(nm); cycle(after=60)
     adsb_gone()
     state = main.tracker.user_trackers[UID].aircraft_state[ICAO]
     state["last_update"] = datetime.now() - timedelta(minutes=45)
@@ -249,7 +266,9 @@ def test_a_long_absence_re_arms_every_ring(monkeypatch):
     state["last_distance"] = 12.0               # last seen outside, back after a long time
     minutes_pass(45)
     sent.clear()
-    adsb_at(9); cycle()
+    adsb_at(9); cycle(after=60)
+    assert sent == []                            # just heard again: is it coming in?
+    adsb_at(7.5); cycle(after=60)
     assert sent == ["10nm"]
 
 
@@ -257,10 +276,12 @@ def test_a_long_absence_re_arms_every_ring(monkeypatch):
 
 def test_approach_filter_fires_once_the_aircraft_lines_up(monkeypatch):
     sent = _setup(monkeypatch, rings=(10, 2), corridor=180)
-    adsb_at(12, track=90); cycle()
-    adsb_at(9.5, track=90); cycle()    # crossed 10 nm on a base leg: held
+    adsb_at(12, track=90); cycle(after=60)
+    adsb_at(9.5, track=90); cycle(after=60)    # crossed 10 nm on a base leg: held
     assert sent == []
-    adsb_at(8, track=178); cycle()     # turned final, still inside the ring
+    adsb_at(8, track=178); cycle(after=60)     # turned final, still inside the ring
+    assert sent == []                  # not for long enough yet
+    adsb_at(6.5, track=178); cycle(after=60)
     assert sent == ["10nm"]
 
 
@@ -268,12 +289,12 @@ def test_approach_filter_fires_once_the_aircraft_lines_up(monkeypatch):
 
 def test_saving_settings_mid_approach_keeps_the_alert(monkeypatch):
     sent = _setup(monkeypatch, rings=(10, 2))
-    adsb_at(12); cycle()
+    adsb_at(12); cycle(after=60)
     asyncio.run(main.tracker.update_user_aircraft(UID, db))   # e.g. airport settings saved
-    adsb_at(9); cycle()
+    adsb_at(9); cycle(after=60)
     assert sent == ["10nm"]
     asyncio.run(main.tracker.update_user_aircraft(UID, db))
-    adsb_at(8); cycle()
+    adsb_at(8); cycle(after=60)
     assert sent == ["10nm"]                                     # and no second one
 
 
@@ -344,13 +365,13 @@ def test_lost_from_sight_at_pattern_height_is_not_a_landing(monkeypatch):
     """Like N7231Q on 14 Nov: "landed" between its 5 nm and 2 nm alerts."""
     sent = _setup(monkeypatch, rings=(15, 10, 5, 2))
     for nm in (18, 12, 4.5):
-        adsb_at(nm, alt=1700, gs=95); cycle()
+        adsb_at(nm, alt=1700, gs=95); cycle(after=60)
     assert sent == ["15nm", "10nm", "5nm"]
     adsb_gone()
     for _ in range(5):                 # a coverage gap 3-5 nm out, at pattern height
         cycle()
     assert "landing" not in sent
-    adsb_at(1.5, alt=1400, gs=90); cycle()
+    adsb_at(1.5, alt=1400, gs=90); cycle(after=60)
     assert sent == ["15nm", "10nm", "5nm", "2nm"]
 
 
@@ -408,21 +429,23 @@ def test_turning_back_after_take_off_is_not_an_arrival(monkeypatch):
 def test_working_an_area_near_the_15_nm_ring_alerts_once(monkeypatch):
     """Like N73784: "crossed 15 nm" at 17:01 and again at 17:47."""
     sent = _setup(monkeypatch)
-    adsb_at(20); cycle()
-    adsb_at(14.5); cycle()
+    adsb_at(20); cycle(after=60)
+    adsb_at(14.5); cycle(after=60)
     assert sent == ["15nm"]
     minutes_pass()
     for nm in (18.5, 14.8, 19, 14.6):                     # in and out around the ring
-        adsb_at(nm); cycle()
+        adsb_at(nm); cycle(after=60)
     assert sent == ["15nm"]
 
 
 def test_crossing_a_ring_sideways_waits_until_it_turns_in(monkeypatch):
     sent = _setup(monkeypatch, rings=(10, 2))
-    adsb_at(11.5, track=90); cycle()
-    adsb_at(10.2, track=90); cycle()                      # inside 10.3, heading east: not inbound
+    adsb_at(11.5, track=90); cycle(after=60)
+    adsb_at(10.2, track=90); cycle(after=60)                      # inside 10.3, heading east: not inbound
     assert sent == []
-    adsb_at(10.1, track=200); cycle()                     # turned toward the field
+    adsb_at(10.1, track=200); cycle(after=60)                     # turned toward the field
+    assert sent == []                                     # not for long enough yet
+    adsb_at(8.6, track=200); cycle(after=60)
     assert sent == ["10nm"]
 
 
