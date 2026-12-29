@@ -274,20 +274,31 @@ def _observe_coverage(owner, icao24, tail, airspace, adsb, ground_fix, adsb_ok, 
         print(f"Coverage check skipped for {tail}: {type(e).__name__}: {e}")
 
 
+def _receiver_time(stamp) -> Optional[datetime]:
+    """A receiver's timestamp as naive UTC, never later than now: a receiver
+    whose clock runs fast must not make every later position look old. None
+    if it cannot be read."""
+    now = datetime.utcnow()
+    if not stamp:
+        return now
+    try:
+        at = datetime.fromisoformat(str(stamp).replace('Z', '+00:00'))
+        if at.tzinfo is not None:
+            at = at.replace(tzinfo=None) - at.utcoffset()
+    except (ValueError, OverflowError):
+        return None
+    return at if at < now else now
+
+
 def _fresh_ground_fix(fix) -> Optional[dict]:
     """A position from the account's receiver, if it is usable and under 30 s
     old. The receiver resends its whole list every few seconds, so a fix that
     has not been refreshed is an aircraft it can no longer hear."""
     if not isinstance(fix, dict) or fix.get('lat') is None or fix.get('lon') is None:
         return None
-    stamp = fix.get('updated_at')
-    if stamp:
-        try:
-            age = (datetime.utcnow() - datetime.fromisoformat(str(stamp).replace('Z', ''))).total_seconds()
-        except ValueError:
-            return None
-        if age > _gs.GROUND_POSITION_MAX_AGE_SECONDS:
-            return None
+    at = _receiver_time(fix.get('updated_at'))
+    if at is None or (datetime.utcnow() - at).total_seconds() > _gs.GROUND_POSITION_MAX_AGE_SECONDS:
+        return None
     return fix
 
 
@@ -390,12 +401,6 @@ def _aircraft_from_ground(icao24: str, tail: str, fix: dict, airspace: dict) -> 
     if isinstance(alt, (int, float)) and correction is not None:
         alt = alt + correction
     heading = fix.get('heading')
-    fix_at = datetime.utcnow()
-    try:
-        if fix.get('updated_at'):
-            fix_at = datetime.fromisoformat(str(fix['updated_at']).replace('Z', ''))
-    except ValueError:
-        pass
     return {
         'icao24': icao24,
         'callsign': tail,
@@ -409,7 +414,7 @@ def _aircraft_from_ground(icao24: str, tail: str, fix: dict, airspace: dict) -> 
         # The receiver sends 0 when it has no track; that is not a heading.
         'heading': heading if heading else None,
         'source': 'ground',
-        'fix_at': fix_at,
+        'fix_at': _receiver_time(fix.get('updated_at')) or datetime.utcnow(),
     }
 
 
@@ -557,6 +562,7 @@ class UserTracker:
         fix = _fix(aircraft_data, airspace)
         last_fix = known.get('fix')
         if (last_fix is not None and fix.at is not None and last_fix.at is not None
+                and last_fix.at <= datetime.utcnow()      # never held back by a time yet to come
                 and (last_fix.at - fix.at).total_seconds() > OLDER_FIX_SECONDS):
             return notifications
         # The same position read again (a source repeats its last one for up

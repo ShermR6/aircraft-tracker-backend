@@ -182,6 +182,20 @@ def test_a_receiver_calling_a_slow_final_ground_is_not_believed(monkeypatch):
     assert fp.is_on_ground(tracker_mod._fix(flagged, airspace), False) is True
 
 
+def test_a_receiver_clock_running_fast_does_not_silence_the_network():
+    airspace = {"center_lat": LAT0, "center_lon": LON0, "field_elevation_ft_msl": ELEV}
+    now = datetime.utcnow()
+    base = {"lat": LAT0, "lon": LON0, "speed": 80, "heading": 180, "on_ground": False, "altitude": 1500}
+    for stamp in ((now + timedelta(days=400)).isoformat(), (now + timedelta(hours=1)).isoformat() + "Z", "9999-12-31T23:59:59",
+                  "0001-01-01T00:00:00+14:00", "junk", None):
+        at = tracker_mod._aircraft_from_ground("a", "N1", dict(base, updated_at=stamp), airspace)["fix_at"]
+        assert at.tzinfo is None and at <= datetime.utcnow(), stamp
+    ahead = (now + timedelta(hours=5)).isoformat() + "+06:00"         # an hour ago, told in local time
+    at = tracker_mod._receiver_time(ahead)
+    assert abs((now - at).total_seconds() - 3600) < 5
+    assert tracker_mod._fresh_ground_fix(dict(base, updated_at="junk")) is None
+
+
 # ── air pressure ─────────────────────────────────────────────────────────────
 
 def _station(lat, lon, altim, age=600, **more):
