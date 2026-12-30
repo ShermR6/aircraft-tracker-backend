@@ -3,7 +3,8 @@ page: who claimed an aircraft, answered an alert, went on duty, joined.
 
 Names are kept as they were, so the history still reads after someone leaves
 or an aircraft is removed. Nothing here may stop the thing it describes: a row
-that can't be written is logged and forgotten.
+that can't be written is logged and forgotten, by the kind of error only: a
+database error's text repeats the values, names and addresses included.
 """
 from datetime import datetime, timedelta
 
@@ -41,7 +42,7 @@ def record(db, org_id, kind: str, who=None, tail=None, about=None) -> None:
                 tail=str(tail)[:20] if tail else None, about=str(about)[:300] if about else None,
             ))
     except Exception as e:
-        print(f"Activity not recorded ({kind}): {type(e).__name__}: {e}")
+        print(f"Activity not recorded ({kind}): {type(e).__name__}")
 
 
 def note(db, org_id, kind: str, who=None, tail=None, about=None) -> None:
@@ -50,7 +51,7 @@ def note(db, org_id, kind: str, who=None, tail=None, about=None) -> None:
         record(db, org_id, kind, who, tail, about)
         db.commit()
     except Exception as e:
-        print(f"Activity not saved ({kind}): {type(e).__name__}: {e}")
+        print(f"Activity not saved ({kind}): {type(e).__name__}")
         db.rollback()
 
 
@@ -63,7 +64,7 @@ def note_schedule(db, org_id, who, about: str) -> None:
             OrgActivity.about == about, OrgActivity.at > datetime.utcnow() - timedelta(minutes=SCHEDULE_REPEAT_MINUTES),
         ).first()
     except Exception as e:
-        print(f"Activity not read: {type(e).__name__}: {e}")
+        print(f"Activity not read: {type(e).__name__}")
         db.rollback()
         return
     if recent is None:
