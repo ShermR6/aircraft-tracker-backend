@@ -2,7 +2,9 @@
 ("crossed 2 nm") alerts, which go out only for one that is arriving.
 
   arriving   pointed at the field and getting closer, for ARRIVING_SECONDS on
-             end, and able to come down to it from where it is
+             end, and able to come down to it from where it is; inside
+             HELD_NM it stays so, whichever way it points, until it lands,
+             goes around or is out of there again
   departing  took off here, went around, or was first heard close in and not
              coming; until it is well away
   away       anything else
@@ -44,7 +46,12 @@ GONE_NM, GONE_SECONDS = 5.0, 300
 OUTBOUND_DEG = 100.0
 # Arriving is over once it has pointed elsewhere this long, or is this much
 # further out than its closest.
-TURNED_SECONDS, PASSED_NM, OVERHEAD_NM = 60, 1.0, 0.3
+TURNED_SECONDS, PASSED_NM = 60, 1.0
+# Not this close in, though: joining the pattern means turning away for a
+# minute or two. In 48 hours at KDTO (30 Dec 2026) all 10 arrivals that were
+# called away in here were doing that, and landed or came straight back in.
+# Out again is a little further, so skirting the line does not flip it.
+HELD_NM, LET_GO_NM = 5.0, 6.0
 GO_AROUND_FT = 1500.0
 
 # A ring is armed again this far outside it, or a little outside it for a while.
@@ -54,7 +61,7 @@ REARM_BEYOND_NM, REARM_SECONDS = 1.0, 300
 GAP_SECONDS = 300
 
 # What is kept for each aircraft between positions (see tracker_memory).
-STATE_KEYS = ('status', 'inbound_since', 'turned_at', 'gone_since', 'closest', 'trend', 'outside')
+STATE_KEYS = ('status', 'inbound_since', 'turned_at', 'gone_since', 'closest', 'trend', 'outside', 'elsewhere_since')
 
 Trend = List[Tuple[float, float]]       # (time, height), oldest first
 
@@ -172,17 +179,21 @@ def update(state: dict, t: float, nm: float, prev_nm: Optional[float], off: Opti
             state.pop('turned_at', None)
         else:
             state.setdefault('turned_at', t)
-        if nm > NEAR_NM:
+        if elsewhere:
+            state.setdefault('elsewhere_since', t)
+        else:
+            state.pop('elsewhere_since', None)
+        if nm > (LET_GO_NM if closest <= HELD_NM else HELD_NM):
             if (up or t - state.get('turned_at', t) >= TURNED_SECONDS
                     or (not pointed and nm > closest + PASSED_NM)):
                 now = 'away'
-        elif up and agl is not None and agl < GO_AROUND_FT + slack:
+        elif t - state.get('elsewhere_since', t) >= TURNED_SECONDS:
+            now = 'away'            # landing at the airport next door
+        elif nm <= NEAR_NM and up and agl is not None and agl < GO_AROUND_FT + slack:
             now = 'departing'       # went around, or a touch-and-go
-        elif agl is not None and agl > LOW_FT + slack and not down and nm > closest + OVERHEAD_NM:
-            now = 'away'            # crossed overhead and stayed up
 
     if now != was:
-        for k in ('closest', 'gone_since', 'turned_at'):
+        for k in ('closest', 'gone_since', 'turned_at', 'elsewhere_since'):
             state.pop(k, None)
     state['status'] = now
     return now == 'arriving' and pointed and able

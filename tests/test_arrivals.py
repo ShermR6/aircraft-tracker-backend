@@ -160,6 +160,43 @@ def test_a_short_turn_holds_the_alert_and_a_long_one_ends_the_arrival():
     assert p.at(6.8, 0) == ("away", False)              # and the 45 s again
 
 
+def held(nm=3.4):
+    """Arriving, and in as far as this."""
+    p, _ = heading_in(60, start=nm + 1.68)
+    assert p.at(nm) == ("arriving", True)
+    return p
+
+
+def test_joining_the_pattern_is_still_arriving():
+    """N20381, 30 Dec 2026: turned north 3.4 nm out to join a wide final, and
+    was "away" for 90 s until it was on it."""
+    p = held()
+    for i in range(12):                                 # two minutes, pointing elsewhere
+        assert p.at(3.4 + i * 0.1, 110) == ("arriving", False)      # and no ring alert meanwhile
+    assert p.at(4.3, 0) == ("arriving", True)
+
+
+def test_inside_5_nm_it_arrives_until_it_leaves():
+    p = held()
+    for nm in (3.8, 4.4, 5.0, 5.4, 5.9):
+        assert p.at(nm, 170, after=30) == ("arriving", False)
+    assert p.at(6.1, 170) == ("away", False)
+
+
+def test_inside_5_nm_a_landing_next_door_is_not_an_arrival():
+    p = held(4.0)
+    assert p.at(4.1, 90, elsewhere=True)[0] == "arriving"
+    assert p.at(4.2, 90, after=61, elsewhere=True)[0] == "away"
+
+
+def test_going_around_is_departing():
+    p = held()
+    assert p.at(1.0, after=80, agl=300.0)[0] == "arriving"
+    for agl in (500.0, 750.0, 1000.0):
+        last = p.at(1.0, 170, after=30, agl=agl)
+    assert last == ("departing", False)
+
+
 def test_landing_elsewhere_stops_the_clock():
     p, _ = heading_in(60)
     arrivals.on_ground(p.state)
