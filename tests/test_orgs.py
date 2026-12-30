@@ -224,6 +224,35 @@ def test_a_lapsed_plan_does_not_stop_anyone_signing_in(monkeypatch):
     assert res.status_code == 401 and res.json()["detail"] == "license_expired"
 
 
+def test_a_new_account_signing_in_several_times_at_once(monkeypatch):
+    """The first page load of somebody new makes the same account twice at the
+    same moment. Seen 30 Dec 2026: an invite answered "tracker_unavailable"."""
+    import aiohttp
+
+    class Answer:
+        status = 200
+        async def json(self): return {"valid": True, "name": "New Person"}
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
+
+    class Session(Answer):
+        def post(self, *a, **k): return Answer()
+    monkeypatch.setattr(aiohttp, "ClientSession", Session)
+    add, others = db.add, []
+
+    def beaten_to_it(row):
+        if isinstance(row, User) and not others:
+            others.append(uuid.uuid4())
+            db.execute(User.__table__.insert().values(id=others[0], email="new@example.com"))
+            db.commit()
+        add(row)
+    monkeypatch.setattr(db, "add", beaten_to_it)
+    res = client.post("/api/auth/google-desktop", json={"email": "new@example.com", "token": "x"},
+                      headers={"x-internal-secret": main.WEBHOOK_INTERNAL_SECRET})
+    assert res.status_code == 200 and res.json()["user_id"] == str(others[0])
+    assert db.query(User).filter(User.email == "new@example.com").count() == 1
+
+
 # ── invites ──────────────────────────────────────────────────────────────────
 
 def test_an_invite_is_for_one_address_once():

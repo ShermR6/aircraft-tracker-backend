@@ -11,7 +11,7 @@ from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
 from sqlalchemy.orm import Session, undefer
 from sqlalchemy import func, text
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from fastapi.responses import JSONResponse
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -693,7 +693,7 @@ async def login(
 
 
 @app.post("/api/auth/google-desktop", response_model=TokenResponse, dependencies=[Depends(require_website)])
-@limiter.limit("10/minute")
+@limiter.limit("120/minute")        # the website asks, for everybody: a first page load can take six
 async def google_desktop_login(
     request: Request,
     db: Session = Depends(get_db)
@@ -738,9 +738,16 @@ async def google_desktop_login(
     if not user:
         user = User(email=email, display_name=website_name)
         db.add(user)
-        db.commit()
-        db.refresh(user)
-        logger.info("Auto-created account for Google OAuth user %s", email)
+        try:
+            db.commit()
+        except IntegrityError:      # another request of the same first page load got there first
+            db.rollback()
+            user = db.query(User).filter(User.email == email).first()
+            if user is None:
+                raise
+        else:
+            db.refresh(user)
+            logger.info("Auto-created an account for a website sign-in")
     elif website_name and user.display_name != website_name:
         user.display_name = website_name
         db.commit()
