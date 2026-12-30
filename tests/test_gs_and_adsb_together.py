@@ -537,6 +537,24 @@ def _live():
     return next(r for r in rows if r["icao24"] == ICAO)
 
 
+def test_live_map_says_departing_after_a_touch_and_go(monkeypatch):
+    # N584SF, 29 Dec 2026: on the upwind after a touch-and-go, 59 nm out earlier
+    # that flight, the app said "On final" with a 1 min ETA.
+    _setup(monkeypatch, rings=(10, 5, 2))
+    _gs.ground_last_fix.pop(UID, None)
+    state = main.tracker.user_trackers[UID].aircraft_state
+    state[ICAO] = {**state.get(ICAO, {}), "status": "departing", "on_ground": False, "last_distance": 1.0,
+                   "max_distance": 59.2, "altitude_agl": 771, "altitude_msl": 1414, "velocity": 91,
+                   "last_update": datetime.now()}
+    row = _live()
+    assert row["flight_status"] == "departing" and row["is_approaching"] is False
+    state[ICAO]["status"] = "arriving"
+    row = _live()
+    assert row["flight_status"] == "arriving" and row["is_approaching"] is True
+    state[ICAO]["status"] = None
+    assert _live()["flight_status"] == "away"
+
+
 def test_live_map_uses_the_receiver_when_it_is_newer(monkeypatch):
     _setup(monkeypatch, rings=(10, 2))
     _gs.ground_last_fix.pop(UID, None)

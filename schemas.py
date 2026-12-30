@@ -129,6 +129,7 @@ class LiveAircraftResponse(BaseModel):
     velocity_kts: Optional[float]
     heading: Optional[float] = None
     is_approaching: bool
+    flight_status: Optional[str] = None  # while flying: 'arriving', 'departing' or 'away'
     last_seen: datetime
     latitude: Optional[float]
     longitude: Optional[float]

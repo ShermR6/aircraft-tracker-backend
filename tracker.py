@@ -2265,7 +2265,9 @@ class CloudAircraftTracker:
                     'altitude_ft_msl': state.get('altitude_msl', 0),
                     'velocity_kts': state.get('velocity', 0),
                     'heading': state.get('heading', 0),
-                    'is_approaching': state.get('last_distance', 0) < state.get('max_distance', 999),
+                    # What the ring alerts go by (arrivals.py), so the app says the same.
+                    'flight_status': (state['status'] if state.get('status') in ('arriving', 'departing') else 'away'),
+                    'is_approaching': state.get('status') == 'arriving' and not state.get('on_ground'),
                     'last_seen': state.get('last_update', datetime.utcnow()),
                     'latitude': state.get('latitude'),
                     'longitude': state.get('longitude'),
