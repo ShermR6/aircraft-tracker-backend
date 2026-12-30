@@ -384,29 +384,24 @@ class OrgActivity(Base):
 
 
 class OrgShift(Base):
-    """One shift of someone's working week, in minutes after midnight at the
-    home airport. An end at or before the start is the next day. See schedule.py."""
-    __tablename__ = "org_shifts"
+    """A shift on the calendar: one date, or the same weekdays every week from
+    `first` to `last` (no last: it keeps going). Dates and minutes after
+    midnight are at the home airport, and an end at or before the start is the
+    next day. See schedule.py."""
+    # org_shifts and org_schedule_days held hours by weekday until 2026-12-30.
+    __tablename__ = "org_calendar_shifts"
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     org_id = Column(UUID(as_uuid=True), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True)
     member_id = Column(UUID(as_uuid=True), ForeignKey("org_members.id", ondelete="CASCADE"), nullable=False, index=True)
-    day = Column(Integer, nullable=False)             # 0 is Monday
+    first = Column(Date, nullable=False)
+    last = Column(Date, nullable=True)                # the same as first for one date
+    weekdays = Column(Integer, nullable=False, default=0)   # a bit for each, Monday is 1; 0 is one date
     start_min = Column(Integer, nullable=False)
     end_min = Column(Integer, nullable=False)
-
-
-class OrgScheduleDay(Base):
-    """One date on which somebody works other hours than their week says.
-    shifts: [[start, end], ...] in minutes; empty is a day off."""
-    __tablename__ = "org_schedule_days"
-    __table_args__ = (UniqueConstraint("member_id", "day", name="uq_org_schedule_day"),)
-
-    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    org_id = Column(UUID(as_uuid=True), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True)
-    member_id = Column(UUID(as_uuid=True), ForeignKey("org_members.id", ondelete="CASCADE"), nullable=False, index=True)
-    day = Column(Date, nullable=False)
-    shifts = Column(JSON, nullable=False)
+    skip = Column(JSON, nullable=False, default=list)       # dates left out, "YYYY-MM-DD"
+    # For one date changed out of a repeating shift: that shift.
+    changed_from = Column(UUID(as_uuid=True), nullable=True)
 
 
 class OrgDutyOff(Base):

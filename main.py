@@ -2578,86 +2578,127 @@ async def set_my_duty(body: dict, person: User = Depends(get_person), db: Sessio
     return {"on_duty_until": working.until.isoformat() if working.on else None, "working": working.json()}
 
 
-@app.get("/api/org/schedule")
-async def get_schedule(start: Optional[str] = None, person: User = Depends(get_person), db: Session = Depends(get_db)):
-    """Everybody's hours for the Monday to Sunday week holding `start`."""
+@app.get("/api/org/shifts")
+async def get_shifts(start: str, end: str, person: User = Depends(get_person), db: Session = Depends(get_db)):
+    """The schedule: everybody's shifts from one date to another."""
     ws = orgs.workspace(db, person)
     org = ws.org or orgs.ensure_org(db, ws.account)
     try:
-        day = schedule.read_date(start) if start else schedule.today(db, ws.account.id)
+        first, last = schedule.read_date(start), schedule.read_date(end)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    monday = day - timedelta(days=day.weekday())
-    hours = schedule.load(db, org, first=monday, last=monday + timedelta(days=6))
+    if not 0 <= (last - first).days <= schedule.MAX_DAYS_SHOWN:
+        raise HTTPException(status_code=400, detail="Ask for up to two months at a time.")
+    hours = schedule.load(db, org, first=first, last=last)
+    people = orgs.members_of(db, org)
+    here = {str(m.id) for m, _ in people}
     return {
         "timezone": hours.zone,
         "today": hours.today.isoformat(),
-        "week_start": monday.isoformat(),
+        "start": first.isoformat(),
+        "end": last.isoformat(),
         "can_edit": ws.role != "member",
-        "members": schedule.week_json(
-            hours, [(m.id, orgs.person_name(u), u.id == person.id) for m, u in orgs.members_of(db, org)], monday),
+        "members": [{"id": str(m.id), "name": orgs.person_name(u), "you": u.id == person.id} for m, u in people],
+        "shifts": [s for s in schedule.calendar_json(hours, first, last) if s["member_id"] in here],
     }
 
 
-def _note_schedule(db, person, member) -> None:
-    them = db.query(User).filter(User.id == member.user_id).first()
-    activity.note_schedule(db, member.org_id, person, orgs.person_name(them))
-
-
-def _member_to_schedule(db, person, member_id: str):
-    """(workspace, member) for an admin about to change this person's hours."""
+def _schedule_to_change(db, person):
+    """(org, today, {member id: (member, name)}) for an admin about to change
+    the schedule, which stays theirs until the commit."""
     ws = _org_admin(db, person)
     org = ws.org or orgs.ensure_org(db, ws.account)
-    member = next((m for m, _ in orgs.members_of(db, org) if str(m.id) == member_id), None)
-    if member is None:
+    schedule.lock(db, org)
+    people = {str(m.id): (m, orgs.person_name(u)) for m, u in orgs.members_of(db, org)}
+    return org, schedule.today(db, ws.account.id), people
+
+
+def _shift_member(people: dict, member_id):
+    found = people.get(member_id) if isinstance(member_id, str) else None
+    if found is None:
         raise HTTPException(status_code=404, detail="They are no longer in your organization.")
-    return ws, member
+    return found
 
 
-@app.put("/api/org/schedule/{member_id}/weekly")
-async def set_weekly_hours(member_id: str, body: dict, person: User = Depends(get_person), db: Session = Depends(get_db)):
-    """Someone's hours for every week, instead of what they were."""
-    _, member = _member_to_schedule(db, person, member_id)
+def _shift_error(db, e: ValueError, name: str = "") -> HTTPException:
+    """Undo what was tried and say why. A clash starts with who it is about."""
+    db.rollback()
+    text = str(e)
+    return HTTPException(status_code=400, detail=f"{name} {text}." if text.startswith("already works") else text)
+
+
+def _shift_on(db, org, today, shift_id: str, on, scope):
+    """(shift, date, whether later ones too) for a change to a shift already there."""
+    if scope not in ("one", "later"):
+        raise HTTPException(status_code=400, detail="Choose this date, or this and later.")
     try:
-        shifts = schedule.read_weekly(body)
+        day = schedule.in_reach(schedule.read_date(on), today)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    schedule.save_weekly(db, member, shifts)
+    shift = schedule.find(db, org, shift_id, day)
+    if shift is None:
+        raise HTTPException(status_code=404, detail="That shift has already been changed or deleted. Reload the page.")
+    return shift, day, scope == "later"
+
+
+def _saved_schedule(db, org_id, person, names) -> dict:
     db.commit()
-    _note_schedule(db, person, member)
+    for name in names:
+        activity.note_schedule(db, org_id, person, name)
     return {"ok": True}
 
 
-@app.put("/api/org/schedule/{member_id}/days/{day}")
-async def set_day_hours(member_id: str, day: str, body: dict, person: User = Depends(get_person), db: Session = Depends(get_db)):
-    """Someone's hours for one date. No shifts: a day off."""
-    ws, member = _member_to_schedule(db, person, member_id)
+@app.post("/api/org/shifts")
+async def add_shift(body: dict, person: User = Depends(get_person), db: Session = Depends(get_db)):
+    """Give one or more people a shift, on one date or every week."""
+    org, today, people = _schedule_to_change(db, person)
+    wanted = body.get("member_ids")
+    if not isinstance(wanted, list) or not wanted or len(wanted) > 200:
+        raise HTTPException(status_code=400, detail="Choose who works this shift.")
+    chosen = {m.id: (m, name) for m, name in (_shift_member(people, i) for i in wanted)}
+    name = ""
+    org_id = org.id
     try:
-        date = schedule.read_date(day)
-        shifts = schedule.read_day(body)
+        new = schedule.read_shift(body, today)
+        for member, name in chosen.values():
+            schedule.add(db, member, new)
     except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    today = schedule.today(db, ws.account.id)
-    if not today - timedelta(days=1) <= date <= today + timedelta(days=schedule.MAX_DAYS_AHEAD):
-        raise HTTPException(status_code=400, detail="Choose a date from yesterday to a year ahead.")
-    schedule.save_day(db, member, date, shifts)
-    db.commit()
-    _note_schedule(db, person, member)
-    return {"ok": True}
+        raise _shift_error(db, e, name)
+    return _saved_schedule(db, org_id, person, [n for _, n in chosen.values()])
 
 
-@app.delete("/api/org/schedule/{member_id}/days/{day}")
-async def clear_day_hours(member_id: str, day: str, person: User = Depends(get_person), db: Session = Depends(get_db)):
-    """Back to the weekly hours on this date."""
-    _, member = _member_to_schedule(db, person, member_id)
+@app.put("/api/org/shifts/{shift_id}")
+async def change_shift(shift_id: str, body: dict, person: User = Depends(get_person), db: Session = Depends(get_db)):
+    """Change a shift on the date `on`, or (scope "later") from then on."""
+    org, today, people = _schedule_to_change(db, person)
+    shift, on, later = _shift_on(db, org, today, shift_id, body.get("on"), body.get("scope"))
+    before = people.get(str(shift.member_id))
+    member, name = _shift_member(people, body.get("member_id"))
+    org_id = org.id
     try:
-        date = schedule.read_date(day)
+        schedule.change(db, shift, on, later, member, schedule.read_shift(body, today))
     except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    schedule.clear_day(db, member, date)
-    db.commit()
-    _note_schedule(db, person, member)
-    return {"ok": True}
+        raise _shift_error(db, e, name)
+    return _saved_schedule(db, org_id, person, dict.fromkeys([before[1], name] if before else [name]))
+
+
+@app.delete("/api/org/shifts/{shift_id}")
+async def delete_shift(shift_id: str, on: Optional[str] = None, scope: str = "one", person: User = Depends(get_person), db: Session = Depends(get_db)):
+    """Take a shift off the date `on`, or (scope "later") off every date from then on."""
+    org, today, people = _schedule_to_change(db, person)
+    shift, day, later = _shift_on(db, org, today, shift_id, on, scope)
+    who = people.get(str(shift.member_id))
+    schedule.remove(db, shift, day, later)
+    return _saved_schedule(db, org.id, person, [who[1]] if who else [])
+
+
+@app.delete("/api/org/members/{member_id}/shifts")
+async def clear_shifts(member_id: str, person: User = Depends(get_person), db: Session = Depends(get_db)):
+    """Delete someone's whole schedule."""
+    org, _, people = _schedule_to_change(db, person)
+    member, name = _shift_member(people, member_id)
+    schedule.clear(db, member)
+    return _saved_schedule(db, org.id, person, [name])
 
 
 def _claim_json(c, aircraft, who, person) -> dict:

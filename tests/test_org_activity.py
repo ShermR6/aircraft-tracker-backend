@@ -106,21 +106,21 @@ def test_duty_is_recorded_when_it_changes(outbox):
 def test_schedule_changes_are_one_row_per_sitting():
     join()
     mid = {m["name"]: m["id"] for m in call(OWNER, "GET", "/api/org").json()["members"]}
-    shift = {"start": "08:00", "end": "17:00"}
     day = (datetime.utcnow() + timedelta(days=3)).date().isoformat()
-    url = f"/api/org/schedule/{mid['other']}"
-    assert call(OWNER, "PUT", url + "/weekly", {"shifts": [{"day": 0, **shift}]}).status_code == 200
-    assert call(OWNER, "PUT", url + f"/days/{day}", {"shifts": []}).status_code == 200
-    assert call(OWNER, "DELETE", url + f"/days/{day}").status_code == 200
-    assert call(OWNER, "PUT", f"/api/org/schedule/{mid['pilot']}/weekly", {"shifts": []}).status_code == 200
-    assert call(OWNER, "PUT", url + "/weekly", {"shifts": [{"day": 9, **shift}]}).status_code == 400
-    assert call(CFI, "PUT", url + "/weekly", {"shifts": []}).status_code == 403
+    shift = {"date": day, "start": "08:00", "end": "17:00"}
+    assert call(OWNER, "POST", "/api/org/shifts", {**shift, "member_ids": [mid["other"]]}).status_code == 200
+    entry = call(OWNER, "GET", f"/api/org/shifts?start={day}&end={day}").json()["shifts"][0]
+    assert call(OWNER, "DELETE", f"/api/org/shifts/{entry['id']}?on={day}").status_code == 200
+    assert call(OWNER, "POST", "/api/org/shifts", {**shift, "member_ids": [mid["other"]]}).status_code == 200
+    assert call(OWNER, "DELETE", f"/api/org/members/{mid['pilot']}/shifts").status_code == 200
+    assert call(OWNER, "POST", "/api/org/shifts", {**shift, "end": "08:00", "member_ids": [mid["other"]]}).status_code == 400
+    assert call(CFI, "DELETE", f"/api/org/members/{mid['other']}/shifts").status_code == 403
     assert since(2)[0] == ("schedule_changed", "pilot", None, "other")
     assert [r[3] for r in since(2)].count("other") == 1
     db.query(OrgActivity).filter(OrgActivity.kind == "schedule_changed").update(
         {"at": datetime.utcnow() - timedelta(minutes=11)})
     db.commit()
-    assert call(OWNER, "PUT", url + "/weekly", {"shifts": []}).status_code == 200
+    assert call(OWNER, "DELETE", f"/api/org/members/{mid['other']}/shifts").status_code == 200
     assert [r[3] for r in rows() if r[0] == "schedule_changed"].count("other") == 2
 
 
