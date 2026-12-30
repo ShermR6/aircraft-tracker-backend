@@ -1499,6 +1499,7 @@ class CloudAircraftTracker:
                                 aircraft_dict[k] = from_adsb[k]
 
                     notifications = await tracker.check_and_notify(aircraft_dict)
+                    self._claims_follow_flight(user_id, notifications)
                     notifications = self._drop_recent_repeats(user_id, notifications)
                     if notifications and not tracker.in_quiet_hours():
                         await self.send_notifications(user_id, notifications)
@@ -1509,8 +1510,9 @@ class CloudAircraftTracker:
                 # not be asked: every aircraft would look lost.
                 if adsb_ok:
                     for icao24 in list(tracker.aircraft_to_track):
-                        notifications = self._drop_recent_repeats(
-                            user_id, tracker.landed_unheard(icao24, getattr(self, '_network_down_at', None)))
+                        notifications = tracker.landed_unheard(icao24, getattr(self, '_network_down_at', None))
+                        self._claims_follow_flight(user_id, notifications)
+                        notifications = self._drop_recent_repeats(user_id, notifications)
                         if notifications and not tracker.in_quiet_hours():
                             await self.send_notifications(user_id, notifications)
 
@@ -1518,6 +1520,30 @@ class CloudAircraftTracker:
                 import traceback
                 print(f"Error tracking for user {user_id}: {e}")
                 traceback.print_exc()
+
+    def _claims_follow_flight(self, user_id: str, notifications: List[dict]) -> None:
+        """A claim ends soon after its aircraft lands at the home field and
+        gets its time back when it takes off (orgs.py). From the events
+        themselves, whether or not anybody is told about them; one query for
+        each landing or takeoff, none otherwise. Never holds up an alert."""
+        if str(user_id).startswith('team:'):
+            return
+        # 'airport' is only there for events at another airport.
+        events = [(n.get('tail'), n['type']) for n in notifications
+                  if n.get('type') in ('landing', 'takeoff') and not n.get('airport')]
+        if not events:
+            return
+        db = None
+        try:
+            db = SessionLocal()
+            orgs.claims_follow_flight(db, user_id, events)
+        except Exception as e:
+            print(f"Claims not moved with the flight: {type(e).__name__}: {e}")
+            if db is not None:
+                db.rollback()
+        finally:
+            if db is not None:
+                db.close()
 
     def _drop_recent_repeats(self, user_id: str, notifications: List[dict]) -> List[dict]:
         """Landings and takeoffs already logged for this aircraft in the last few

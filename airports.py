@@ -5,12 +5,15 @@ data/airports.json is [ident, lat, lon, elevation ft, half the longest runway
 nm, farthest runway end from the centre nm] for about 37,600 airports
 (heliports left out), the last three null where not known. From OurAirports
 (public domain), 29 Dec 2026.
+data/timezones.json is {time zone: its airports}, worked out from the same
+positions with the boundaries of timezone-boundary-builder (ODbL).
 Loaded on first use and bucketed by whole degree, so a lookup only measures
 the airports in the 3 x 3 degrees around the position.
 """
 import json
 import os
 import re
+from functools import lru_cache
 from math import asin, atan2, cos, degrees, radians, sin, sqrt
 from typing import Optional
 
@@ -105,6 +108,21 @@ def nearest_airport(lat, lon, within_nm: float = AT_AIRPORT_NM) -> Optional[str]
                 if d <= best_nm:
                     best, best_nm = ident, d
     return best
+
+
+@lru_cache(maxsize=1024)
+def timezone_at(lat, lon) -> Optional[str]:
+    """The time zone of the closest airport within 60 nm, like
+    "America/Chicago", or None. The file is read again for a position not
+    asked before rather than held in memory: fields hardly ever change."""
+    ident = nearest_airport(lat, lon, 60.0)
+    if ident is None:
+        return None
+    try:
+        with open(os.path.join(os.path.dirname(__file__), "data", "timezones.json"), encoding="utf-8") as f:
+            return next((zone for zone, idents in json.load(f).items() if ident in idents.split(" ")), None)
+    except (OSError, ValueError):
+        return None
 
 
 def heading_to_another(lat, lon, track, alt_ft, rate_fpm, home_lat, home_lon, code=None) -> bool:

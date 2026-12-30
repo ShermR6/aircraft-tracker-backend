@@ -31,15 +31,20 @@ from typing import List, Optional
 
 from sqlalchemy.exc import IntegrityError
 
+import activity
+import schedule
 from alert_rules import _ALERT_TYPE_RE, normalize_alert_type, send_channels_for_tier
 from models import Aircraft, OrgClaim, OrgInvite, OrgMember, Organization, User
 from plans import member_limit, plan_tier
 
 INVITE_DAYS = 7
-# On duty ends by itself, so nobody stays on duty for days after forgetting.
+# On duty by hand ends by itself, so nobody stays on for days after forgetting.
 DUTY_HOURS = 12
 # A claim covers one arrival or departure, not the whole day.
 CLAIM_HOURS = 3
+# Once the aircraft lands, time to put it away. Flying again (a touch-and-go, a
+# taxi-back) gives the claim its full time back: see claims_follow_flight.
+CLAIM_AFTER_LANDING_MINUTES = 15
 # An organization can have this many invites out, and send this many in a day:
 # each one is an email to an address somebody typed in.
 MAX_PENDING_INVITES = 50
@@ -197,6 +202,7 @@ def create_invite(db, ws, email: str, role: str, now: datetime = None):
     invite = OrgInvite(org_id=org.id, email=email, role=role, token_hash=_hash(token), invited_by=ws.person.id,
                        created_at=now, sent_at=now, expires_at=now + timedelta(days=INVITE_DAYS))
     db.add(invite)
+    activity.record(db, org.id, "invited", ws.person, about=email)
     db.commit()
     return invite, token
 
@@ -264,6 +270,7 @@ def accept_invite(db, person, invite, now: datetime = None) -> Organization:
         db.rollback()
         raise OrgError(409, "This invite has already been used.")
     db.add(OrgMember(org_id=org.id, user_id=person.id, role=invite.role, joined_at=now))
+    activity.record(db, org.id, "joined", person)
     # Nobody should be able to join an organization its owner has just walked out of.
     own = org_of(db, person)
     if own is not None:
@@ -275,9 +282,13 @@ def accept_invite(db, person, invite, now: datetime = None) -> Organization:
 def forget_user(db, user) -> None:
     """Take an account that is being deleted out of every organization. One it
     owns goes with it: its members are back in their own accounts."""
+    for member in db.query(OrgMember).filter(OrgMember.user_id == user.id).all():
+        schedule.forget(db, member.org_id, member.id)
     db.query(OrgMember).filter(OrgMember.user_id == user.id).delete()
     org = org_of(db, user)
+    activity.forget_user(db, user, org)
     if org is not None:
+        schedule.forget(db, org.id)
         db.query(OrgInvite).filter(OrgInvite.org_id == org.id).delete()
         db.query(OrgMember).filter(OrgMember.org_id == org.id).delete()
         db.delete(org)
@@ -359,9 +370,10 @@ def load_people(db, account_id, tier: str) -> SimpleNamespace:
         # A plan that dropped to a smaller one alerts as many people as it covers.
         limit = member_limit(tier)
         members = [(m, u) for m, u in members[:limit] if not m.muted and (m.email_on or m.sms_on)]
-        if org.duty_only:
+        if members and org.duty_only:
             now = datetime.utcnow()
-            members = [(m, u) for m, u in members if on_duty(m, now)]
+            hours = schedule.load(db, org, now)
+            members = [(m, u) for m, u in members if schedule.status(hours, m.id, now).on]
         if not members:
             return nobody
         ids = {a.tail_number: str(a.id) for a in db.query(Aircraft).filter(
@@ -438,20 +450,24 @@ def members_by_phone(db, norm_phone: str) -> list:
 
 # ── On duty ──────────────────────────────────────────────────────────────────
 
-def on_duty(member, now: datetime = None) -> bool:
-    until = member.on_duty_until
-    return until is not None and until > (now or datetime.utcnow())
+# Working hours, and the rules for who is working, are in schedule.py.
 
-
-def set_duty(db, member, on: bool, now: datetime = None) -> None:
+def set_duty(db, org, member, on: bool, now: datetime = None) -> schedule.Status:
+    """Switch someone on or off by hand, and say where that leaves them. On:
+    in a shift, until it ends; otherwise for DUTY_HOURS. Off: a shift they
+    are in counts as over."""
     now = now or datetime.utcnow()
-    member.on_duty_until = now + timedelta(hours=DUTY_HOURS) if on else None
+    shift_ends = schedule.shift_now(schedule.load(db, org, now), member.id, now)
+    member.on_duty_until = now + timedelta(hours=DUTY_HOURS) if on and shift_ends is None else None
+    schedule.switch_off_until(db, member, None if on else shift_ends)
     db.commit()
+    return schedule.status(schedule.load(db, org, now), member.id, now)
 
 
 def on_duty_names(db, org, now: datetime = None) -> list:
     now = now or datetime.utcnow()
-    return [person_name(u) for m, u in members_of(db, org) if on_duty(m, now)]
+    hours = schedule.load(db, org, now)
+    return [person_name(u) for m, u in members_of(db, org) if schedule.status(hours, m.id, now).on]
 
 
 # ── Claims ───────────────────────────────────────────────────────────────────
@@ -500,9 +516,11 @@ def claim(db, ws, aircraft_id=None, tail=None, now: datetime = None) -> OrgClaim
         c.expires_at = now + timedelta(hours=CLAIM_HOURS)
         db.commit()
         return c
+    org = ws.org or ensure_org(db, ws.account)
     c = OrgClaim(account_id=ws.account.id, aircraft_id=aircraft.id, claimed_by=ws.person.id,
                  claimed_at=now, expires_at=now + timedelta(hours=CLAIM_HOURS))
     db.add(c)
+    activity.record(db, org.id, "claimed", ws.person, tail=aircraft.tail_number)
     db.commit()
     return c
 
@@ -510,11 +528,13 @@ def claim(db, ws, aircraft_id=None, tail=None, now: datetime = None) -> OrgClaim
 def release(db, ws, claim_id, now: datetime = None) -> None:
     """End a claim: your own, or anyone's if you are an admin."""
     now = now or datetime.utcnow()
-    for c, _, who in live_claims(db, ws.account.id, now):
+    for c, aircraft, who in live_claims(db, ws.account.id, now):
         if str(c.id) == str(claim_id):
             if who.id != ws.person.id and ws.role == "member":
                 raise OrgError(403, "Only an admin can release someone else's claim.")
             c.released_at = now
+            activity.record(db, ws.org.id if ws.org else None, "released", ws.person, tail=aircraft.tail_number,
+                            about=person_name(who) if who.id != ws.person.id else None)
             db.commit()
             return
     raise OrgError(404, "That claim has already ended.")
@@ -522,8 +542,38 @@ def release(db, ws, claim_id, now: datetime = None) -> None:
 
 def release_mine(db, ws, now: datetime = None) -> int:
     now = now or datetime.utcnow()
-    mine = [c for c, _, who in live_claims(db, ws.account.id, now) if who.id == ws.person.id]
-    for c in mine:
+    mine = [(c, aircraft.tail_number) for c, aircraft, who in live_claims(db, ws.account.id, now) if who.id == ws.person.id]
+    for c, tail in mine:
         c.released_at = now
+        activity.record(db, ws.org.id if ws.org else None, "released", ws.person, tail=tail)
     db.commit()
     return len(mine)
+
+
+def drop_claims(db, account_id, user_id) -> None:
+    """Someone is leaving: nobody should think they still have an aircraft."""
+    db.query(OrgClaim).filter(OrgClaim.account_id == account_id, OrgClaim.claimed_by == user_id,
+                              OrgClaim.released_at.is_(None)).update({"released_at": datetime.utcnow()}, synchronize_session=False)
+
+
+def claims_follow_flight(db, account_id, events, now: datetime = None) -> int:
+    """Landings and takeoffs at the home field, as (tail, "landing" or
+    "takeoff") in the order they happened, move the end of a live claim: soon
+    after a landing, its full time again after a takeoff. So the claim lasts
+    through touch-and-goes and taxi-backs and ends after a full stop. Returns
+    how many claims moved."""
+    now = now or datetime.utcnow()
+    last = {tail: kind for tail, kind in events if kind in ("landing", "takeoff")}
+    if not last:
+        return 0
+    rows = (
+        db.query(OrgClaim, Aircraft.tail_number).join(Aircraft, Aircraft.id == OrgClaim.aircraft_id)
+        .filter(OrgClaim.account_id == account_id, Aircraft.tail_number.in_(list(last)),
+                OrgClaim.released_at.is_(None), OrgClaim.expires_at > now).all()
+    )
+    for c, tail in rows:
+        c.expires_at = now + (timedelta(minutes=CLAIM_AFTER_LANDING_MINUTES) if last[tail] == "landing"
+                              else timedelta(hours=CLAIM_HOURS))
+    if rows:
+        db.commit()
+    return len(rows)

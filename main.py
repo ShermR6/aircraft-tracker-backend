@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session, undefer
 from sqlalchemy import func, text
 from sqlalchemy.exc import OperationalError
 from fastapi.responses import JSONResponse
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from pydantic import BaseModel
 import jwt
@@ -47,6 +47,8 @@ sentry_sdk.init(
 )
 
 from database import get_db, engine, Base, SessionLocal
+import activity
+import schedule
 import orgs
 from models import User, License, Aircraft, AlertSetting, Integration, AirportConfig, SavedLocation, Team, TeamMember, TeamChannel, TeamAircraft, TeamAirportConfig, TeamAlertSetting, TeamInviteToken, TeamRole, AircraftClaim, TeamShift, TeamShiftMember, TeamDutyOverride, ExpectedArrival, EscalationConfig, AlertEscalation
 from schemas import (
@@ -2500,8 +2502,13 @@ async def get_org(person: User = Depends(get_person), db: Session = Depends(get_
     org = ws.org or orgs.ensure_org(db, ws.account)
     invites = orgs.pending_invites(db, org) if ws.role != "member" else []
     now = datetime.utcnow()
+    hours = schedule.load(db, org, now)
+    people = [(m, u, schedule.status(hours, m.id, now)) for m, u in orgs.members_of(db, org)]
     return {
         "name": orgs.org_name(org, ws.account),
+        "named": bool(org.name),
+        "has_schedule": schedule.has_any(db, org, hours),
+        "timezone": hours.zone,
         "role": ws.role,
         "member_limit": member_limit(get_user_tier(ws.account, db)),
         "duty_only": bool(org.duty_only),
@@ -2516,9 +2523,10 @@ async def get_org(person: User = Depends(get_person), db: Session = Depends(get_
                 "email_on": m.email_on and not m.muted,
                 "sms_on": m.sms_on and not m.muted,
                 "joined_at": m.joined_at.isoformat() if m.joined_at else None,
-                "on_duty_until": m.on_duty_until.isoformat() if orgs.on_duty(m, now) else None,
+                "on_duty_until": working.until.isoformat() if working.on else None,
+                "working": working.json(),
             }
-            for m, u in orgs.members_of(db, org)
+            for m, u, working in people
         ],
         "invites": [_invite_json(i) for i in invites],
     }
@@ -2532,21 +2540,117 @@ async def change_org(body: dict, person: User = Depends(get_person), db: Session
     org = orgs.ensure_org(db, ws.account)
     if "name" in body:
         try:
-            org.name = orgs.clean_name(body.get("name"))
+            name = orgs.clean_name(body.get("name"))
         except orgs.OrgError as e:
             raise _org_error(e)
+        if name != org.name:
+            org.name = name
+            activity.record(db, org.id, "renamed", person, about=orgs.org_name(org, ws.account))
     if "duty_only" in body:
         org.duty_only = body["duty_only"] is True
     db.commit()
     return {"name": orgs.org_name(org, ws.account), "duty_only": bool(org.duty_only)}
 
 
+def _switch_duty(db, org, person, member, on: bool, now: datetime = None):
+    """orgs.set_duty, noted in the organization's activity if it changed anything."""
+    now = now or datetime.utcnow()
+    was = schedule.status(schedule.load(db, org, now), member.id, now).on
+    working = orgs.set_duty(db, org, member, on, now)
+    if working.on != was:
+        activity.note(db, org.id, "duty_on" if working.on else "duty_off", person)
+    return working
+
+
 @app.put("/api/org/my-duty")
 async def set_my_duty(body: dict, person: User = Depends(get_person), db: Session = Depends(get_db)):
-    """Go on or off duty. On duty ends by itself after orgs.DUTY_HOURS."""
-    _, member = _own_membership(db, person)
-    orgs.set_duty(db, member, body.get("on") is True)
-    return {"on_duty_until": member.on_duty_until.isoformat() if member.on_duty_until else None}
+    """Go on or off duty. On duty ends by itself: with the shift they are in,
+    or after orgs.DUTY_HOURS."""
+    ws, member = _own_membership(db, person)
+    working = _switch_duty(db, orgs.org_of(db, ws.account), person, member, body.get("on") is True)
+    return {"on_duty_until": working.until.isoformat() if working.on else None, "working": working.json()}
+
+
+@app.get("/api/org/schedule")
+async def get_schedule(start: Optional[str] = None, person: User = Depends(get_person), db: Session = Depends(get_db)):
+    """Everybody's hours for the Monday to Sunday week holding `start`."""
+    ws = orgs.workspace(db, person)
+    org = ws.org or orgs.ensure_org(db, ws.account)
+    try:
+        day = schedule.read_date(start) if start else schedule.today(db, ws.account.id)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    monday = day - timedelta(days=day.weekday())
+    hours = schedule.load(db, org, first=monday, last=monday + timedelta(days=6))
+    return {
+        "timezone": hours.zone,
+        "today": hours.today.isoformat(),
+        "week_start": monday.isoformat(),
+        "can_edit": ws.role != "member",
+        "members": schedule.week_json(
+            hours, [(m.id, orgs.person_name(u), u.id == person.id) for m, u in orgs.members_of(db, org)], monday),
+    }
+
+
+def _note_schedule(db, person, member) -> None:
+    them = db.query(User).filter(User.id == member.user_id).first()
+    activity.note_schedule(db, member.org_id, person, orgs.person_name(them))
+
+
+def _member_to_schedule(db, person, member_id: str):
+    """(workspace, member) for an admin about to change this person's hours."""
+    ws = _org_admin(db, person)
+    org = ws.org or orgs.ensure_org(db, ws.account)
+    member = next((m for m, _ in orgs.members_of(db, org) if str(m.id) == member_id), None)
+    if member is None:
+        raise HTTPException(status_code=404, detail="They are no longer in your organization.")
+    return ws, member
+
+
+@app.put("/api/org/schedule/{member_id}/weekly")
+async def set_weekly_hours(member_id: str, body: dict, person: User = Depends(get_person), db: Session = Depends(get_db)):
+    """Someone's hours for every week, instead of what they were."""
+    _, member = _member_to_schedule(db, person, member_id)
+    try:
+        shifts = schedule.read_weekly(body)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    schedule.save_weekly(db, member, shifts)
+    db.commit()
+    _note_schedule(db, person, member)
+    return {"ok": True}
+
+
+@app.put("/api/org/schedule/{member_id}/days/{day}")
+async def set_day_hours(member_id: str, day: str, body: dict, person: User = Depends(get_person), db: Session = Depends(get_db)):
+    """Someone's hours for one date. No shifts: a day off."""
+    ws, member = _member_to_schedule(db, person, member_id)
+    try:
+        date = schedule.read_date(day)
+        shifts = schedule.read_day(body)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    today = schedule.today(db, ws.account.id)
+    if not today - timedelta(days=1) <= date <= today + timedelta(days=schedule.MAX_DAYS_AHEAD):
+        raise HTTPException(status_code=400, detail="Choose a date from yesterday to a year ahead.")
+    schedule.save_day(db, member, date, shifts)
+    db.commit()
+    _note_schedule(db, person, member)
+    return {"ok": True}
+
+
+@app.delete("/api/org/schedule/{member_id}/days/{day}")
+async def clear_day_hours(member_id: str, day: str, person: User = Depends(get_person), db: Session = Depends(get_db)):
+    """Back to the weekly hours on this date."""
+    _, member = _member_to_schedule(db, person, member_id)
+    try:
+        date = schedule.read_date(day)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    schedule.clear_day(db, member, date)
+    db.commit()
+    _note_schedule(db, person, member)
+    return {"ok": True}
 
 
 def _claim_json(c, aircraft, who, person) -> dict:
@@ -2583,6 +2687,23 @@ async def release_claim(claim_id: str, person: User = Depends(get_person), db: S
     except orgs.OrgError as e:
         raise _org_error(e)
     return {"message": "Released"}
+
+
+@app.get("/api/org/activity")
+async def get_org_activity(limit: int = 30, before: Optional[str] = None,
+                           person: User = Depends(get_person), db: Session = Depends(get_db)):
+    """What people in the organization did, newest first. `before`: the time
+    of the last one already shown, for the next page."""
+    ws = orgs.workspace(db, person)
+    if ws.org is None:
+        return {"items": [], "more": False}
+    try:
+        until = datetime.fromisoformat(before) if before else None
+        if until is not None and until.tzinfo is not None:
+            until = until.astimezone(timezone.utc).replace(tzinfo=None)
+    except (ValueError, OverflowError):
+        raise HTTPException(status_code=400, detail="That isn't a time.")
+    return activity.page(db, ws.org.id, person, ws.role != "member", limit, until)
 
 
 @app.post("/api/org/invites")
@@ -2667,7 +2788,11 @@ async def leave_org(person: User = Depends(get_person), db: Session = Depends(ge
     ws = orgs.workspace(db, person)
     if ws.role == "owner":
         raise HTTPException(status_code=400, detail="You own this organization, so you can't leave it.")
-    db.query(orgs.OrgMember).filter(orgs.OrgMember.org_id == ws.org.id, orgs.OrgMember.user_id == person.id).delete()
+    _, member = _own_membership(db, person)
+    schedule.forget(db, ws.org.id, member.id)
+    orgs.drop_claims(db, ws.account.id, person.id)
+    db.delete(member)
+    activity.record(db, ws.org.id, "left", person)
     db.commit()
     return {"message": "You have left the organization"}
 
@@ -2690,7 +2815,10 @@ async def change_member_role(member_id: str, body: dict, person: User = Depends(
     member = _other_member(db, ws, member_id)
     if body.get("role") not in ("admin", "member"):
         raise HTTPException(status_code=400, detail="Choose member or admin.")
-    member.role = body["role"]
+    if member.role != body["role"]:
+        member.role = body["role"]
+        them = db.query(User).filter(User.id == member.user_id).first()
+        activity.record(db, member.org_id, "role_changed", person, about=f"{orgs.person_name(them)}: {member.role}")
     db.commit()
     return {"id": member_id, "role": member.role}
 
@@ -2701,6 +2829,10 @@ async def remove_member(member_id: str, person: User = Depends(get_person), db: 
     member = _other_member(db, ws, member_id)
     if member.role == "admin" and ws.role != "owner":
         raise HTTPException(status_code=403, detail="Only the owner can remove an admin.")
+    them = db.query(User).filter(User.id == member.user_id).first()
+    activity.record(db, member.org_id, "removed", person, about=orgs.person_name(them))
+    schedule.forget(db, member.org_id, member.id)
+    orgs.drop_claims(db, ws.account.id, member.user_id)
     db.delete(member)
     db.commit()
     return {"message": "Removed"}
@@ -3940,10 +4072,11 @@ def _last_alert(db: Session, account, now: datetime):
     )
 
 
-def _ack(db: Session, account, name: str, now: datetime) -> str:
+def _ack(db: Session, account, person, now: datetime) -> str:
     """Mark the latest alert answered, on every channel it went to. Its
-    delivery status is left as it was."""
+    delivery status is left as it was. `person` is None for a shared phone."""
     from models import NotificationLog
+    name = orgs.person_name(person) if person else SHARED_PHONE
     last = _last_alert(db, account, now)
     if last is None:
         return "No recent alerts to acknowledge."
@@ -3957,6 +4090,8 @@ def _ack(db: Session, account, name: str, now: datetime) -> str:
         NotificationLog.sent_at.between(last.sent_at - timedelta(minutes=2), last.sent_at + timedelta(minutes=2)),
         NotificationLog.acked_at.is_(None),
     ).update({"acked_at": now, "acked_by": name[:120]}, synchronize_session=False)
+    org = orgs.org_of(db, account)
+    activity.record(db, org.id if org else None, "acked", person, tail=last.aircraft_tail, about=last.alert_type)
     db.commit()
     return f"Acknowledged: {what}."
 
@@ -3981,7 +4116,7 @@ async def _org_sms_command(raw_body: str, s, db: Session):
     if cmd == "STATUS":
         return _twiml_reply(await _sms_status(str(s.account.id)))
     if cmd == "ACK":
-        return _twiml_reply(_ack(db, s.account, orgs.person_name(s.person) if s.person else SHARED_PHONE, now))
+        return _twiml_reply(_ack(db, s.account, s.person, now))
     if cmd in ("CLAIM", "UNCLAIM", "DUTY") and s.person is None:
         return _twiml_reply("This is the account's shared number. To claim aircraft or go on duty, text from your own "
                             "number: add it under Organization, My alerts, in the web app.")
@@ -3996,7 +4131,8 @@ async def _org_sms_command(raw_body: str, s, db: Session):
             orgs.claim(db, s, tail=tail, now=now)
         except orgs.OrgError as e:
             return _twiml_reply(e.detail)
-        return _twiml_reply(f"You've claimed {tail.upper()} for {orgs.CLAIM_HOURS} hours. Reply UNCLAIM to let it go.")
+        return _twiml_reply(f"You've claimed {tail.upper()}. The claim ends {orgs.CLAIM_AFTER_LANDING_MINUTES} minutes after "
+                            f"it lands for good, or in {orgs.CLAIM_HOURS} hours. Reply UNCLAIM to let it go.")
     if cmd == "UNCLAIM":
         n = orgs.release_mine(db, s, now)
         return _twiml_reply(f"Released {n} claim{'s' if n != 1 else ''}." if n else "You have no claims open.")
@@ -4005,14 +4141,19 @@ async def _org_sms_command(raw_body: str, s, db: Session):
         if toggle not in ("ON", "OFF"):
             return _twiml_reply("Reply DUTY ON or DUTY OFF.")
         member = s.member
+        org = s.org or orgs.ensure_org(db, s.account)
         if member is None:
-            org = s.org or orgs.ensure_org(db, s.account)
             member = db.query(orgs.OrgMember).filter(orgs.OrgMember.org_id == org.id, orgs.OrgMember.user_id == s.person.id).first()
         if member is None:
             return _twiml_reply("Can't find you in an organization.")
-        orgs.set_duty(db, member, toggle == "ON", now)
-        return _twiml_reply(f"You're on duty for the next {orgs.DUTY_HOURS} hours. Reply DUTY OFF when you finish."
-                            if toggle == "ON" else "You're off duty.")
+        hours = schedule.load(db, org, now)
+        shift_ends = schedule.shift_now(hours, member.id, now)
+        ends = schedule.local_clock(shift_ends, hours.tz) if shift_ends else None
+        _switch_duty(db, org, s.person, member, toggle == "ON", now)
+        if toggle == "ON":
+            return _twiml_reply((f"You're on duty until your shift ends at {ends}." if ends else
+                                 f"You're on duty for the next {orgs.DUTY_HOURS} hours.") + " Reply DUTY OFF when you finish.")
+        return _twiml_reply(f"You're off duty for the rest of this shift, until {ends}." if ends else "You're off duty.")
     if cmd == "WHOSON":
         org = s.org or orgs.org_of(db, s.account)
         names = orgs.on_duty_names(db, org, now) if org else []

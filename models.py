@@ -3,7 +3,7 @@ Database Models
 SQLAlchemy ORM models for PostgreSQL
 """
 
-from sqlalchemy import Column, String, Boolean, Integer, Float, DateTime, ForeignKey, JSON, Text, BigInteger, UniqueConstraint
+from sqlalchemy import Column, String, Boolean, Integer, Float, Date, DateTime, ForeignKey, JSON, Text, BigInteger, UniqueConstraint, Index
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import relationship, deferred
 import logging
@@ -365,6 +365,57 @@ class OrgClaim(Base):
     claimed_at = Column(DateTime, default=datetime.utcnow)
     expires_at = Column(DateTime, nullable=False)
     released_at = Column(DateTime, nullable=True)
+
+
+class OrgActivity(Base):
+    """One thing somebody in an organization did: see activity.py. Names are
+    copies, and who_id is no foreign key, so history outlives membership."""
+    __tablename__ = "org_activity"
+    __table_args__ = (Index("ix_org_activity_org_at", "org_id", "at"),)
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    org_id = Column(UUID(as_uuid=True), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False)
+    at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    kind = Column(String(20), nullable=False)
+    who_id = Column(UUID(as_uuid=True), nullable=True, index=True)
+    who = Column(String(255), nullable=True)       # None: a shared phone
+    tail = Column(String(20), nullable=True)
+    about = Column(String(300), nullable=True)
+
+
+class OrgShift(Base):
+    """One shift of someone's working week, in minutes after midnight at the
+    home airport. An end at or before the start is the next day. See schedule.py."""
+    __tablename__ = "org_shifts"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    org_id = Column(UUID(as_uuid=True), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True)
+    member_id = Column(UUID(as_uuid=True), ForeignKey("org_members.id", ondelete="CASCADE"), nullable=False, index=True)
+    day = Column(Integer, nullable=False)             # 0 is Monday
+    start_min = Column(Integer, nullable=False)
+    end_min = Column(Integer, nullable=False)
+
+
+class OrgScheduleDay(Base):
+    """One date on which somebody works other hours than their week says.
+    shifts: [[start, end], ...] in minutes; empty is a day off."""
+    __tablename__ = "org_schedule_days"
+    __table_args__ = (UniqueConstraint("member_id", "day", name="uq_org_schedule_day"),)
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    org_id = Column(UUID(as_uuid=True), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True)
+    member_id = Column(UUID(as_uuid=True), ForeignKey("org_members.id", ondelete="CASCADE"), nullable=False, index=True)
+    day = Column(Date, nullable=False)
+    shifts = Column(JSON, nullable=False)
+
+
+class OrgDutyOff(Base):
+    """Someone who switched themselves off in the middle of a shift, until it ends."""
+    __tablename__ = "org_duty_off"
+
+    member_id = Column(UUID(as_uuid=True), ForeignKey("org_members.id", ondelete="CASCADE"), primary_key=True)
+    org_id = Column(UUID(as_uuid=True), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True)
+    until = Column(DateTime, nullable=False)
 
 
 class OrgInvite(Base):
