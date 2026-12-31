@@ -165,6 +165,7 @@ from feeder import (  # noqa: E402
     claim_devices, device_status, feeder_summary, is_feeder_license, record_feed_minute,
     sync_feeder_license,
 )
+import billing  # noqa: E402
 
 import ground_state as _gs
 import flight_trails
@@ -514,6 +515,20 @@ async def refresh_entitlement(db, user, ent):
             await tracker.update_user_aircraft(str(user.id), db)
         except Exception as e:
             logger.error("Could not update tracking for %s after a plan change: %s", user.id, e)
+
+
+async def plan_changed(db, users) -> None:
+    """Start or stop tracking for accounts whose plan the website's Stripe
+    webhook just changed (billing.py). What is remembered of the website's
+    answer is from before the change, so it goes. Never fails the webhook: the
+    plan itself is saved, and a retry would not find anything to do."""
+    for user in users:
+        forget_entitlement(user.email)
+        try:
+            await tracker.update_user_aircraft(str(user.id), db)
+        except Exception as e:
+            db.rollback()
+            logger.error("Could not update tracking after a plan change: %s", type(e).__name__)
 
 
 def adopt_entitlement(db, user, ent):
@@ -1588,8 +1603,8 @@ async def provision_license(
     db: Session = Depends(get_db)
 ):
     """
-    Called by the website's Stripe webhook to create a license
-    in the backend database. Timer does NOT start until desktop activation.
+    Called by the website's Stripe webhook to create a license in the backend
+    database and start the buyer's plan. Safe to repeat (billing.py).
     """
     # Verify internal secret
     secret = request.headers.get("X-Webhook-Secret")
@@ -1598,7 +1613,9 @@ async def provision_license(
 
     # Check if license already exists
     existing = db.query(License).filter(License.license_key == data.license_key).first()
+    forget_entitlement(billing.clean_email(data.email))
     if existing:
+        await plan_changed(db, billing.start_again(db, existing, data.email, data.stripe_subscription_id))
         return {"message": "License already exists", "license_key": data.license_key}
 
     # Determine max activations based on tier
@@ -1613,34 +1630,26 @@ async def provision_license(
         "owner": -1,
     }
 
-    # Create the license — status is "inactive" until desktop activation
+    # There is nothing to activate: the plan runs from the moment it is bought.
     license = License(
         license_key=data.license_key,
         tier=data.tier,
-        status="inactive",
+        status="active",
         activations_max=tier_limits.get(data.tier, 100),
         activations_used=0,
         stripe_subscription_id=data.stripe_subscription_id,
         created_at=datetime.utcnow(),
-        # activated_at and expires_at are NULL — set when user activates in desktop app
+        activated_at=datetime.utcnow(),
+        # expires_at stays empty until Stripe gives a date: the first renewal, or a cancellation.
     )
     db.add(license)
-    db.commit()
-    db.refresh(license)
+    db.flush()
 
     # Attach it to the buyer straight away, using the email the webhook already
-    # sends. Without this the licence sits unowned until someone types the key
-    # into the desktop app, which is the step this removes: buy, log in, done.
-    linked_email = (data.email or "").lower().strip()
-    if linked_email:
-        buyer = db.query(User).filter(User.email == linked_email).first()
-        if not buyer:
-            buyer = User(email=linked_email)
-            db.add(buyer)
-            db.flush()
-        buyer.license_id = license.id
-        db.commit()
-        logger.info("Linked %s to %s", data.license_key, linked_email)
+    # sends: buy, sign in, done.
+    linked_email = billing.clean_email(data.email)
+    await plan_changed(db, billing.start(db, license, linked_email))
+    logger.info("License provisioned: %s", data.license_key)
 
     return {
         "message": "License provisioned successfully",
@@ -1675,15 +1684,19 @@ async def renew_license(
         raise HTTPException(status_code=404, detail="License not found")
 
     new_expires_at = datetime.fromisoformat(expires_at_str.replace("Z", "+00:00")).replace(tzinfo=None)
+    for u in db.query(User).filter(User.license_id == license.id).all():
+        forget_entitlement(u.email)
+
+    if license.status == billing.ENDED:
+        logger.warning("Renewal ignored, the subscription has ended: %s", license_key)
+        return {"message": "Renewal ignored (ended)", "license_key": license_key}
 
     # Out-of-order webhook protection — never shorten an existing expiry
     if license.expires_at and new_expires_at <= license.expires_at:
         logger.warning("Renewal ignored (out-of-order): %s new=%s existing=%s", license_key, new_expires_at, license.expires_at)
         return {"message": "Renewal ignored (out-of-order)", "license_key": license_key}
 
-    license.expires_at = new_expires_at
-    license.status = "active"
-    db.commit()
+    await plan_changed(db, billing.paid_through(db, license, new_expires_at))
 
     logger.info("License renewed: %s until %s", license_key, expires_at_str)
     return {"message": "License renewed", "license_key": license_key, "expires_at": expires_at_str}
@@ -3617,20 +3630,7 @@ async def expire_license(
     if not license:
         raise HTTPException(status_code=404, detail="License not found")
 
-    license.status = "inactive"
-    license.expires_at = datetime.utcnow()
-    db.commit()
-
-    # Stop tracking and revoke GS access for any user on this license
-    try:
-        user = db.query(User).filter(User.license_id == license.id).first()
-        if user:
-            tracker.remove_user(str(user.id))
-            if getattr(user, 'ground_station_enabled', False):
-                user.ground_station_enabled = False
-                db.commit()
-    except Exception as e:
-        logger.error("Failed to stop tracker for expired license %s: %s", license_key, e)
+    await plan_changed(db, billing.end(db, license))
 
     return {"message": "License expired", "license_key": license_key}
 
@@ -4046,6 +4046,21 @@ async def push_display_name(request: Request, db: Session = Depends(get_db)):
     if user:
         user.display_name = new_name or None
         db.commit()
+
+
+@app.post("/api/internal/membership")
+async def membership(request: Request, db: Session = Depends(get_db)):
+    """Whose organization this person works in, for the website's checkout: a
+    plan bought by someone who is in another person's organization would run on
+    an account they are not using."""
+    if not _valid_internal_secret(request.headers.get("x-internal-secret")):
+        raise HTTPException(status_code=403, detail="Forbidden")
+    email = billing.clean_email((await request.json()).get("email"))
+    person = db.query(User).filter(User.email == email).first() if email else None
+    ws = orgs.workspace(db, person) if person else None
+    if ws is None or ws.role == "owner":
+        return {"member_of": None}
+    return {"member_of": orgs.org_name(ws.org, ws.account)}
 
 
 @app.delete("/api/internal/user")
