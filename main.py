@@ -48,6 +48,7 @@ sentry_sdk.init(
 
 from database import get_db, engine, Base, SessionLocal
 import activity
+import quiet_hours
 import schedule
 import orgs
 from models import User, License, Aircraft, AlertSetting, Integration, AirportConfig, SavedLocation, Team, TeamMember, TeamChannel, TeamAircraft, TeamAirportConfig, TeamAlertSetting, TeamInviteToken, TeamRole, AircraftClaim, TeamShift, TeamShiftMember, TeamDutyOverride, ExpectedArrival, EscalationConfig, AlertEscalation
@@ -2129,6 +2130,10 @@ async def get_airport_config(
         # Landing/takeoff alerts at other airports too.
         "away_field_alerts": bool(read_optional_column(db, config, "away_field_alerts")),
         "away_airports": clean_idents(read_optional_column(db, config, "away_airports")),
+        # The zone quiet_hours_start and _end are written in, and the airport's.
+        "quiet_hours_timezone": quiet_hours.zone_of(
+            read_optional_column(db, config, "timezone"), config.latitude, config.longitude),
+        "airport_timezone": quiet_hours.airport_zone(config.latitude, config.longitude),
         "id": str(config.id),
         "airport_code": config.airport_code,
         "airport_name": config.airport_name,
@@ -2194,8 +2199,10 @@ async def save_airport_config(
     _current_headings = read_optional_column(db, config, "approach_runway_headings")
     _current_away = read_optional_column(db, config, "away_field_alerts")
     _current_away_airports = clean_idents(read_optional_column(db, config, "away_airports"))
+    _current_zone = read_optional_column(db, config, "timezone")
 
     if config:
+        quiet_hours.keep_zone(config, _current_zone, config_data)      # before anything below changes
         if "away_airports" in config_data and clean_idents(config_data["away_airports"]) != _current_away_airports:
             config.away_airports = clean_idents(config_data["away_airports"])
         if "away_field_alerts" in config_data and bool(config_data["away_field_alerts"]) != bool(_current_away):
@@ -2253,6 +2260,8 @@ async def save_airport_config(
         _new_headings = clean_headings(config_data.get("approach_runway_headings"))
         if _new_headings:
             config.approach_runway_headings = _new_headings
+        if quiet_hours.known(config_data.get("quiet_hours_timezone")) and "quiet_hours_start" in config_data:
+            config.timezone = config_data["quiet_hours_timezone"]
         if config_data.get("away_field_alerts"):
             config.away_field_alerts = True
         if clean_idents(config_data.get("away_airports")):
@@ -3204,6 +3213,9 @@ async def activate_location(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
+    # Read first: on a database without the column this rolls the session back.
+    config = db.query(AirportConfig).filter(AirportConfig.user_id == current_user.id).first()
+    quiet_zone = read_optional_column(db, config, "timezone")
     # Deactivate all locations for this user
     db.query(SavedLocation).filter(
         SavedLocation.user_id == current_user.id
@@ -3218,8 +3230,9 @@ async def activate_location(
     loc.is_active = True
 
     # Also sync to AirportConfig so tracker uses it
-    config = db.query(AirportConfig).filter(AirportConfig.user_id == current_user.id).first()
     if config:
+        # The quiet hours stay where they are when the airport moves.
+        quiet_hours.keep_zone(config, quiet_zone, {"latitude": loc.latitude, "longitude": loc.longitude})
         config.airport_name = loc.name
         config.airport_code = loc.airport_code
         config.latitude = loc.latitude

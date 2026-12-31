@@ -29,6 +29,7 @@ import arrivals
 import eta
 import flight_phase
 import pressure
+import quiet_hours
 import tracker_memory
 from arrivals import rearm_at
 from alert_rules import send_channels_for_tier, routed_integrations, approach_headings, heading_allowed
@@ -64,8 +65,6 @@ def _is_safe_public_url(url: str) -> bool:
             return False
     return True
 
-
-from functools import lru_cache
 
 # A ring that fired is not armed again within this many minutes unless the
 # aircraft has left all the rings (beyond rearm_at of the largest) or taken
@@ -479,25 +478,6 @@ def _aircraft_from_ground(icao24: str, tail: str, fix: dict, airspace: dict) -> 
     }
 
 
-try:
-    from timezonefinder import TimezoneFinder
-    _tf = TimezoneFinder()
-except Exception:
-    _tf = None
-
-
-@lru_cache(maxsize=1024)
-def _tz_name_for(lat, lon):
-    """IANA timezone name for a coordinate (cached). Used so quiet hours are
-    evaluated in the location's local time rather than the server's UTC."""
-    if _tf is None or lat is None or lon is None:
-        return None
-    try:
-        return _tf.timezone_at(lat=float(lat), lng=float(lon))
-    except Exception:
-        return None
-
-
 class UserTracker:
     """Tracks aircraft for a single user"""
 
@@ -554,26 +534,7 @@ class UserTracker:
         return nm
 
     def in_quiet_hours(self) -> bool:
-        qh = self.config.get('quiet_hours', {})
-        if not qh.get('enabled', False):
-            return False
-        start_str = qh.get('start', '23:00')
-        end_str = qh.get('end', '06:00')
-        tz_name = self.config.get('timezone')
-        if tz_name:
-            try:
-                from zoneinfo import ZoneInfo
-                from datetime import timezone as _utc
-                now_str = datetime.now(_utc.utc).astimezone(ZoneInfo(tz_name)).strftime('%H:%M')
-            except Exception:
-                now_str = datetime.utcnow().strftime('%H:%M')
-        else:
-            now_str = datetime.utcnow().strftime('%H:%M')
-        if start_str <= end_str:
-            return start_str <= now_str <= end_str
-        else:
-            # Overnight span e.g. 23:00 → 06:00
-            return now_str >= start_str or now_str <= end_str
+        return quiet_hours.is_quiet(self.config.get('quiet_hours') or {}, self.config.get('timezone'))
 
     def event_field(self, lat, lon):
         """Where a landing or takeoff at (lat, lon) happened, as
@@ -1026,6 +987,7 @@ class CloudAircraftTracker:
         # rolls the session back.
         runway_headings = read_optional_column(db, airport_config, "approach_runway_headings")
         away_field_alerts = bool(read_optional_column(db, airport_config, "away_field_alerts"))
+        quiet_zone = read_optional_column(db, airport_config, "timezone")
         from airports import clean_idents
         away_airports = set(clean_idents(read_optional_column(db, airport_config, "away_airports")))
 
@@ -1068,7 +1030,8 @@ class CloudAircraftTracker:
                 'start': airport_config.quiet_hours_start,
                 'end': airport_config.quiet_hours_end
             },
-            'timezone': getattr(airport_config, 'timezone', None) or _tz_name_for(airport_config.latitude, airport_config.longitude),
+            'timezone': quiet_hours.zone_of(quiet_zone, airport_config.latitude, airport_config.longitude),
+            'airport_timezone': quiet_hours.airport_zone(airport_config.latitude, airport_config.longitude),
         }
 
         aircraft_list = [
@@ -1138,7 +1101,8 @@ class CloudAircraftTracker:
                 'enabled': config_row.quiet_hours_enabled,
                 'start': config_row.quiet_hours_start,
                 'end': config_row.quiet_hours_end,
-            }
+            },
+            'timezone': quiet_hours.zone_of(None, config_row.latitude, config_row.longitude),
         }
 
         aircraft_list = [
@@ -1619,6 +1583,7 @@ class CloudAircraftTracker:
                     tracker = self.user_trackers.get(user_id)
                     if tracker:
                         notification['airport'] = notification.get('airport') or tracker.config.get('airport_code', '')
+                        notification['zone'] = tracker.config.get('airport_timezone')
                     alert_type = notification['type']
                     template = alert_settings.get(alert_type, self.get_default_template(alert_type))
                     message = self.format_message(template, notification)
@@ -1968,7 +1933,7 @@ class CloudAircraftTracker:
                 altitude=f"{notification.get('altitude', 0):.0f}",
                 eta=notification.get('eta', 'N/A'),
                 speed=f"{notification.get('speed', 0):.0f}",
-                time=notification.get('time', datetime.now()).strftime('%H:%M'),
+                time=quiet_hours.clock(notification.get('time'), notification.get('zone')),
                 airport=notification.get('airport', ''),
                 runway=runway,
             )

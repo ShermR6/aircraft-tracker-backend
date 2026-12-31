@@ -260,6 +260,9 @@ class AirportConfig(Base):
     quiet_hours_enabled = Column(Boolean, default=True)
     quiet_hours_start = Column(String(5), default="23:00")
     quiet_hours_end = Column(String(5), default="06:00")
+    # The time zone those two are written in, like "America/Chicago". Empty:
+    # the airport's own (quiet_hours.py).
+    timezone = deferred(Column(String(64), nullable=True))
 
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
