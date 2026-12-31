@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 
 import pytest
 
+import phone_verify
 import test_api_integration as api
 from models import License
 from test_api_integration import _fresh_db  # noqa: F401  (autouse: clean database per test)
@@ -230,7 +231,9 @@ def test_an_ended_pro_plan_leaves_nothing_a_customer_can_use_through_the_receive
     user().ground_station_enabled = flag
     db.commit()
     api._integration("discord")
-    api._integration("sms")
+    db.add(main.Integration(user_id=USER_ID, type="sms", config={"to_phone": "+19405551234"}, enabled=True))
+    phone_verify._prove(db, USER_ID, USER_ID, "+19405551234", True, datetime.utcnow())
+    db.commit()
     fix = {"a00001": {"lat": 33.2, "lon": -97.2, "altitude": 1500, "speed": 80, "heading": 180, "on_ground": False}}
 
     sent = []
