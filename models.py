@@ -91,7 +91,9 @@ class HeardAircraft(Base):
 class FlightHistory(Base):
     """One recorded flight of a tracked aircraft, for replay. Kept 48 hours.
     points: [[unix s, lat, lon, alt ft or null, speed kt or null, track or
-    null, on ground 0/1, source a/f/r/h]], oldest first. See flight_history.py."""
+    null, on ground 0/1, source a/f/r/h]], oldest first. See flight_history.py.
+    The altitude is as the transponder sent it, never corrected for pressure:
+    flight_replay.py does that when a flight is shown."""
     __tablename__ = "flight_history"
 
     id = Column(Integer, primary_key=True, autoincrement=True)
@@ -103,6 +105,20 @@ class FlightHistory(Base):
     ended = Column(Boolean, default=False)
     n_points = Column(Integer, default=0)
     points = Column(JSON, nullable=True)
+
+
+class PressureReading(Base):
+    """The air pressure at a place (rounded to 0.1 degree) at one time, to
+    correct recorded altitudes with. Kept a day longer than recorded flights.
+    See pressure_history.py."""
+    __tablename__ = "pressure_readings"
+    __table_args__ = (UniqueConstraint("lat", "lon", "at"),)
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    lat = Column(Float, nullable=False)
+    lon = Column(Float, nullable=False)
+    at = Column(DateTime, nullable=False, index=True)
+    hpa = Column(Float, nullable=False)
 
 
 class CoverageGap(Base):

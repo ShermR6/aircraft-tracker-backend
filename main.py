@@ -168,6 +168,8 @@ from feeder import (  # noqa: E402
 import ground_state as _gs
 import flight_trails
 import flight_history
+import flight_replay
+import pressure_history
 
 # Website URL for syncing license status
 WEBSITE_URL = os.getenv("WEBSITE_URL", "https://finalpingapp.com")
@@ -1204,7 +1206,9 @@ async def ground_positions_post(
         _gs.ground_positions_at[str(current_user.id)] = now
         _gs.remember_fixes(str(current_user.id), positions, now)
         # The flight so far, for the Live Map's trail: tracked aircraft only.
-        tracked = getattr(tracker.user_trackers.get(str(current_user.id)), "aircraft_to_track", {})
+        mine = tracker.user_trackers.get(str(current_user.id))
+        tracked = getattr(mine, "aircraft_to_track", {})
+        airspace = (getattr(mine, "config", None) or {}).get("airspace")
         for icao, fix in positions.items():
             if isinstance(fix, dict) and isinstance(icao, str) and (icao in tracked or icao.lower() in tracked):
                 heard_at = _gs.fix_time(fix, now)
@@ -1212,12 +1216,14 @@ async def ground_positions_post(
                     str(current_user.id), icao, fix.get("lat"), fix.get("lon"), fix.get("on_ground"),
                     heard_at,
                 )
-                # Receiver 3.8+ sends the altitude as reported; older ones only the field-elevation guess.
+                try:
+                    alt, speed, track, grounded = flight_replay.receiver_fix(fix, airspace)
+                except Exception as e:
+                    logger.warning("Receiver position not recorded: %s", type(e).__name__)
+                    continue
                 flight_history.record(
                     str(current_user.id), icao, tracked.get(icao) or tracked.get(icao.lower()), heard_at,
-                    fix.get("lat"), fix.get("lon"),
-                    fix.get("alt_baro") if fix.get("alt_baro") is not None else fix.get("altitude"),
-                    fix.get("speed"), fix.get("heading") or None, fix.get("on_ground"), "receiver")
+                    fix.get("lat"), fix.get("lon"), alt, speed, track, grounded, "receiver")
     return {"ok": True}
 
 
@@ -1929,17 +1935,41 @@ async def _flyitaly_trace(icao24: str, day: str, max_age_s: float = 300.0, timeo
     return trace
 
 
-def _flight_summary(r) -> dict:
-    pts = r.points or []
-    alts = [p[3] for p in pts if p[3] is not None]
+def _replay_home(current_user, db) -> Optional[dict]:
+    """{lat, lon, elevation_ft} of the account's field, the elevation the
+    alerts use. None without one."""
+    import airports
+    import tracker as _tr
+    cfg = db.query(AirportConfig).filter(AirportConfig.user_id == current_user.id).first()
+    try:
+        lat, lon = float(cfg.latitude), float(cfg.longitude)
+    except (AttributeError, TypeError, ValueError):
+        return None
+    elevation = _tr._field_elevation({
+        "airport": airports.at_field(lat, lon, cfg.airport_code),
+        "field_elevation_ft_msl": cfg.elevation_ft_msl, "center_lat": lat, "center_lon": lon})
+    return {"lat": lat, "lon": lon, "elevation_ft": elevation or None}
+
+
+def _flight_summary(r, points: list, uncorrected: list) -> dict:
+    """One flight in numbers, from its points as flight_replay.prepare()
+    leaves them. `alt_corrected`: altitudes are above sea level throughout;
+    if false, some are as the transponder sent them."""
+    epoch = datetime(1970, 1, 1)
+    start = epoch + timedelta(seconds=points[0][0]) if points else r.started_at
+    end = epoch + timedelta(seconds=points[-1][0]) if points else r.last_at
     return {
         "id": r.id, "tail": r.tail, "icao24": r.icao24,
-        "started_at": r.started_at.isoformat(), "last_at": r.last_at.isoformat(),
+        "started_at": start.isoformat(), "last_at": end.isoformat(),
         "in_progress": not r.ended,
-        "minutes": round((r.last_at - r.started_at).total_seconds() / 60),
-        "max_alt_ft": max(alts) if alts else None,
-        "points": r.n_points or len(pts),
+        "minutes": round((end - start).total_seconds() / 60),
+        "max_alt_ft": flight_replay.highest_ft(points),
+        "alt_corrected": not uncorrected,
+        "points": len(points),
     }
+
+
+_summaries: dict = {}              # flight id -> (points and field it was made from, summary); ended flights only
 
 
 @app.get("/api/aircraft/flights")
@@ -1964,8 +1994,24 @@ async def list_recorded_flights(
                     FlightHistory.icao24 == row.icao24.lower(),
                     FlightHistory.last_at >= since)
             .order_by(FlightHistory.started_at.desc()).limit(50).all())
+    home = _replay_home(current_user, db)
+    known, todo = {}, []
+    for r in rows:
+        made_from, summary = _summaries.get(r.id, (None, None))
+        if made_from == (r.n_points, r.last_at, home):
+            known[r.id] = summary
+        else:
+            todo.append((r, (r.n_points, r.last_at, home), list(r.points or [])))
+    if todo:
+        air = await pressure_history.around(db, [pts for _, _, pts in todo], home and (home["lat"], home["lon"]))
+        if len(_summaries) > 5000:
+            _summaries.clear()
+        for r, made_from, pts in todo:
+            known[r.id] = _flight_summary(r, *flight_replay.prepare(pts, air, home))
+            if r.ended and known[r.id]["alt_corrected"]:
+                _summaries[r.id] = (made_from, known[r.id])
     return {"tail": row.tail_number, "keep_hours": flight_history.KEEP_HOURS,
-            "flights": [_flight_summary(r) for r in rows]}
+            "flights": [known[r.id] for r in rows]}
 
 
 @app.get("/api/aircraft/flights/{flight_id}")
@@ -1975,7 +2021,9 @@ async def get_recorded_flight(
     db: Session = Depends(get_db),
 ):
     """One recorded flight, every point, for replay: our own positions with
-    FlyItalyADSB's track filled in between, and the alerts sent during it."""
+    FlyItalyADSB's track filled in between, and the alerts sent during it.
+    Altitudes are above sea level, except in the `uncorrected` stretches
+    [[from, to]], where the air pressure is not known (flight_replay.py)."""
     from models import FlightHistory, NotificationLog
     r = db.get(FlightHistory, flight_id)
     if r is None or r.owner != str(current_user.id):
@@ -1984,7 +2032,11 @@ async def get_recorded_flight(
     days = sorted({r.started_at.strftime("%Y-%m-%d"), r.last_at.strftime("%Y-%m-%d")})
     traces = [t for t in [await _flyitaly_trace(r.icao24, d) for d in days] if t]
     if traces:
-        points = flight_history.fill_from_history(points, traces)
+        points = flight_history.fill_from_history(
+            points, traces, apart_s=3.0, lag_s=flight_history.clock_lag_s(points, traces))
+    home = _replay_home(current_user, db)
+    air = await pressure_history.around(db, [points], home and (home["lat"], home["lon"]))
+    points, uncorrected = flight_replay.prepare(points, air, home)
 
     logs = (db.query(NotificationLog)
             .filter(NotificationLog.user_id == current_user.id,
@@ -1992,16 +2044,16 @@ async def get_recorded_flight(
                     NotificationLog.sent_at >= r.started_at - timedelta(minutes=2),
                     NotificationLog.sent_at <= r.last_at + timedelta(minutes=2))
             .order_by(NotificationLog.sent_at).all())
-    alerts, seen = [], set()
+    alerts, seen = [], {}
     for n in logs:
         # One alert fans out to every channel: one entry per alert.
-        k = (n.alert_type, int(n.sent_at.timestamp() // 120))
-        if k in seen:
+        before, seen[n.alert_type] = seen.get(n.alert_type), n.sent_at
+        if before is not None and n.sent_at - before < timedelta(seconds=60):
             continue
-        seen.add(k)
         alerts.append({"type": n.alert_type, "at": n.sent_at.isoformat()})
-    return dict(_flight_summary(r), points=points, alerts=alerts,
-                filled_from_history=bool(traces))
+    return dict(_flight_summary(r, points, uncorrected), points=points, alerts=alerts,
+                uncorrected=uncorrected, field_elevation_ft=home and home["elevation_ft"],
+                filled_from_history=any(p[7] == "h" for p in points))
 
 
 @app.get("/api/aircraft/live", response_model=List[LiveAircraftResponse])

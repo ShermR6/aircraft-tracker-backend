@@ -3,6 +3,7 @@ import asyncio
 from datetime import datetime, timedelta
 
 import flight_history as fh
+import pressure_history
 import test_api_integration as api
 from test_api_integration import _fresh_db  # noqa: F401  (autouse: clean database per test)
 
@@ -162,6 +163,10 @@ def test_list_and_replay_a_flight_with_its_alerts(monkeypatch):
     async def no_history(icao, day):
         return None
     monkeypatch.setattr(api.main, "_flyitaly_trace", no_history)
+
+    async def no_pressure(session, place):
+        return []
+    monkeypatch.setattr(pressure_history, "_history", no_pressure)
 
     listed = client.get("/api/aircraft/flights?tail=N172AK").json()
     assert listed["keep_hours"] == 48 and len(listed["flights"]) == 1

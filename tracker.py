@@ -29,6 +29,7 @@ import arrivals
 import eta
 import flight_phase
 import pressure
+import pressure_history
 import tracker_memory
 from arrivals import rearm_at
 from alert_rules import send_channels_for_tier, routed_integrations, approach_headings, heading_allowed
@@ -324,6 +325,7 @@ def _save_flight_trails() -> None:
             db.close()
     except Exception as e:
         print(f"Flight history not saved: {type(e).__name__}: {e}")
+    pressure_history.save(SessionLocal)
 
 
 # Aircraft that can fly slowly or stand still in the air: rotorcraft, balloons,
