@@ -8,6 +8,10 @@ flight starts when the aircraft first moves and ends after it has sat on the
 ground for 10 minutes or gone unheard for 30, the same rules as the Live Map's
 trail, so pattern work with touch-and-goes is one flight.
 
+Altitudes are kept as the transponder sent them, not corrected for the day's
+air pressure, and speeds are over the ground: flight_replay.py turns them into
+what is shown.
+
 When a flight is replayed, FlyItalyADSB's track for it (a point about every
 5 seconds) fills in between the network polls: see fill_from_history.
 
@@ -17,6 +21,8 @@ picks the open flights back up. Nothing here can stop tracking.
 import bisect
 import os
 from datetime import datetime, timedelta
+from math import cos, radians, sin
+from statistics import median
 from typing import Dict, List, Optional, Tuple
 
 KEEP_HOURS = float(os.getenv("FLIGHT_HISTORY_HOURS", "48"))
@@ -197,10 +203,45 @@ def load(db, now: Optional[datetime] = None) -> int:
 
 # ── replay ───────────────────────────────────────────────────────────────────
 
-def fill_from_history(points: List[list], traces: List[dict], pad_s: float = 120.0) -> List[list]:
+GPS_ALTITUDE = 8                   # bit in a track point's flags: the altitude is not the transponder's
+USUAL_LAG_S = 0.9                  # measured on 12 flights, 28-29 Dec 2026
+
+
+def clock_lag_s(points: List[list], traces: List[dict]) -> float:
+    """How many seconds later our clock stamps a position than FlyItalyADSB's
+    track does (the time a request takes, mostly): how far along the track our
+    points are ahead of or behind it, divided by the speed. Without this,
+    points of the two only seconds apart make the aircraft lurch."""
+    track = []
+    for tr in traces:
+        base = _num(tr.get("timestamp")) if isinstance(tr, dict) else None
+        for p in (tr.get("trace") or []) if base is not None else ():
+            if isinstance(p, list) and len(p) >= 6 and None not in (_num(p[0]), _num(p[1]), _num(p[2]), _num(p[5])):
+                track.append((base + p[0], p[1], p[2], p[5]))
+    track.sort()
+    times, lags = [p[0] for p in track], []
+    for t, lat, lon, _, gs, *_ in points:
+        i = bisect.bisect_left(times, t)
+        if not gs or gs < 60 or not 0 < i < len(times):
+            continue
+        a, b = track[i - 1], track[i]
+        if b[0] - a[0] > 12 or b[0] <= a[0] or abs((a[3] - b[3] + 180) % 360 - 180) > 8:
+            continue               # a hole or a turn: not a straight line to measure along
+        f, way, wide = (t - a[0]) / (b[0] - a[0]), radians(a[3]), cos(radians(lat))
+        north = (lat - a[1] - (b[1] - a[1]) * f) * 60
+        east = (lon - a[2] - (b[2] - a[2]) * f) * 60 * wide
+        lags.append(-(east * sin(way) + north * cos(way)) / gs * 3600)
+    return min(3.0, max(-3.0, median(lags))) if len(lags) >= 5 else USUAL_LAG_S
+
+
+def fill_from_history(points: List[list], traces: List[dict], pad_s: float = 120.0,
+                      apart_s: float = 2.0, lag_s: float = 0.0) -> List[list]:
     """Adds FlyItalyADSB track points (readsb trace_full: [offset, lat, lon,
-    alt or "ground", gs, track, ...] after `timestamp`) that fall inside this
-    flight and are more than 2 s from any point already recorded."""
+    alt or "ground", gs, track, flags, ...] after `timestamp`) that fall inside
+    this flight and are at least `apart_s` from any point already there. Their
+    times are moved by `lag_s` onto our clock. Altitudes are the transponder's,
+    like the recorded ones; one worked out by GPS instead (measured from
+    another zero, about 90 ft off in Texas) is left out."""
     if not points:
         return points
     start, end = points[0][0] - pad_s, points[-1][0] + pad_s
@@ -216,14 +257,16 @@ def fill_from_history(points: List[list], traces: List[dict], pad_s: float = 120
             off, lat, lon = _num(p[0]), _num(p[1]), _num(p[2])
             if off is None or lat is None or lon is None:
                 continue
-            t = base + off
+            t = base + off + lag_s
             if t < start or t > end:
                 continue
             i = bisect.bisect_left(have, t)
-            if any(0 <= j < len(have) and abs(have[j] - t) < 2.0 for j in (i - 1, i)):
+            if any(0 <= j < len(have) and abs(have[j] - t) < apart_s for j in (i - 1, i)):
                 continue
+            have.insert(i, t)
             ground = p[3] == "ground"
-            alt = None if ground else _num(p[3])
+            by_gps = len(p) > 6 and isinstance(p[6], int) and p[6] & GPS_ALTITUDE
+            alt = None if ground or by_gps else _num(p[3])
             gs, trk = _num(p[4]), _num(p[5])
             extra.append([round(t, 1), round(lat, 5), round(lon, 5),
                           None if alt is None else int(alt),

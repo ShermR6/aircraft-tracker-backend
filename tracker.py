@@ -29,6 +29,7 @@ import arrivals
 import eta
 import flight_phase
 import pressure
+import pressure_history
 import quiet_hours
 import squawk
 import tracker_memory
@@ -326,6 +327,7 @@ def _save_flight_trails() -> None:
             db.close()
     except Exception as e:
         print(f"Flight history not saved: {type(e).__name__}: {e}")
+    pressure_history.save(SessionLocal)
 
 
 # Aircraft that can fly slowly or stand still in the air: rotorcraft, balloons,
