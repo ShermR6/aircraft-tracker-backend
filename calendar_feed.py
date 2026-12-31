@@ -148,7 +148,7 @@ async def fetch(link: str) -> bytes:
         async with aiohttp.ClientSession(
                 connector=connector, cookie_jar=aiohttp.DummyCookieJar(), auto_decompress=False, trust_env=False,
                 timeout=aiohttp.ClientTimeout(total=TIMEOUT_SECONDS),
-                headers={"User-Agent": "FinalPing calendar reader", "Accept": "text/calendar, */*;q=0.5",
+                headers={"User-Agent": "Calendar reader/1.0", "Accept": "text/calendar, */*;q=0.5",
                          "Accept-Encoding": "gzip"}) as session:
             session.trace_configs.clear()        # Sentry's, which would keep the link
             for _ in range(MAX_REDIRECTS + 1):
@@ -357,7 +357,7 @@ def _one(event: dict, name: str) -> str:
 
 
 def _people(event: dict, name: str) -> List[Tuple[str, str]]:
-    return [(re.sub(r"^mailto:", "", value.strip(), flags=re.I).lower(), params.get("CN", ""))
+    return [(re.sub(r"^mailto:", "", value[:300].strip(), flags=re.I).lower(), params.get("CN", "")[:200])
             for params, value in event.get(name, [])[:50] if params.get("PARTSTAT", "").upper() != "DECLINED"]
 
 
@@ -525,6 +525,9 @@ def _add(feed: Feed, key: str, event: dict, changed: Optional[dict], stamp: Unio
             for one in value.split(","):
                 gone = _when(params, one, home)
                 left_out.add(gone.local.date() if gone.tz is None else gone.utc())
+        # Once for all its times: a long text on an event that repeats is a lot of work.
+        location, description = _text(_one(event, "LOCATION")[:1000])[:500], _text(_one(event, "DESCRIPTION")[:10_000])[:5000]
+        attendees, organizer = _people(event, "ATTENDEE"), _people(event, "ORGANIZER")
         for local in times:
             starts_at = _utc(local, start.tz)
             if left_out & {starts_at, local.date()} or (changed and (starts_at in changed or local.date() in changed)):
@@ -536,8 +539,7 @@ def _add(feed: Feed, key: str, event: dict, changed: Optional[dict], stamp: Unio
                 raise FeedError("That calendar has too many events to read.")
             feed.events.append(Event(
                 id=f"{key}@{'' if stamp is False else (starts_at if stamp is True else stamp).strftime('%Y%m%dT%H%M%S')}",
-                series=key, title=title, location=_text(_one(event, "LOCATION"))[:500],
-                description=_text(_one(event, "DESCRIPTION"))[:5000], starts_at=starts_at, ends_at=ends_at,
-                attendees=_people(event, "ATTENDEE"), organizer=_people(event, "ORGANIZER")))
+                series=key, title=title, location=location, description=description, starts_at=starts_at, ends_at=ends_at,
+                attendees=attendees, organizer=organizer))
     except (ValueError, OverflowError):
         feed.skipped[key] = title

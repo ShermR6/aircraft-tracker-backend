@@ -112,7 +112,7 @@ def test_a_stranger_sees_nothing_of_it():
 # alerts and duty, claims (anyone can say "I have this one") and flights (see test_flights.py).
 OWN = {"/api/org/join", "/api/org/leave", "/api/org/my-alerts", "/api/org/my-alerts/test", "/api/org/my-duty",
        "/api/org/my-alerts/phone/code", "/api/org/my-alerts/phone/verify", "/api/org/claims", "/api/org/claims/{claim_id}",
-       "/api/org/flights", "/api/org/flights/{flight_id}"}
+       "/api/org/flights", "/api/org/flights/{flight_id}", "/api/org/flights/{flight_id}/back"}
 
 
 def _changes_the_account():

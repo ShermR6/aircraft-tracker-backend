@@ -70,6 +70,18 @@ def add_routes(app, get_person, get_db, limiter) -> None:
         db.commit()
         return {"ok": True}
 
+    @app.post("/api/org/flights/{flight_id}/back")
+    async def flight_is_back(flight_id: str, person=Depends(get_person), db=Depends(get_db)):
+        """Its landing was not heard, and somebody says it is back."""
+        ws, org = place(db, person)
+        try:
+            tail, who = flights.described(db, org, flights.mark_back(db, ws, org, flight_id))
+        except no as e:
+            raise refused(db, e)
+        activity.record(db, org.id, "flight_back", person, tail=tail, about=who)
+        db.commit()
+        return {"ok": True}
+
     @app.delete("/api/org/flights/{flight_id}")
     async def cancel_flight(flight_id: str, person=Depends(get_person), db=Depends(get_db)):
         ws, org = place(db, person)

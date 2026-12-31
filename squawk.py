@@ -26,7 +26,7 @@ from typing import List, NamedTuple, Optional
 
 import airports
 import ground_state
-from alert_rules import EMERGENCY as ALERT_TYPE
+ALERT_TYPE = "emergency"
 
 CODES = {"7500": "unlawful interference", "7600": "radio failure", "7700": "general emergency"}
 

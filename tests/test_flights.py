@@ -269,7 +269,7 @@ def test_a_flight_is_booked_and_everybody_sees_it(club):
     tomorrow = there_today() + timedelta(days=1)
     assert {k: v for k, v in f.items() if k not in ("id", "due_at")} == {
         "aircraft_id": club.a, "tail": "N100FP", "member_id": club.cfi, "who": "other", "date": str(tomorrow), "start": "13:00", "end": "16:00",
-        "ends_next_day": False, "note": "Pattern work", "source": "app", "calendar": None, "status": "scheduled", "can_change": True,
+        "ends_next_day": False, "note": "Pattern work", "source": "app", "calendar": None, "status": "scheduled", "can_change": True, "can_mark_back": False,
         "departed_at": None, "returned_at": None}
     assert f["due_at"] == T(16, 0, tomorrow).isoformat()
     assert page(CFI, 1)["can_edit_all"] is False and page(CFI, 2)["flights"] == [] == page(CFI)["flights"]
@@ -460,6 +460,24 @@ def test_back_in_time_says_nothing(club, out):
     for now in ((16,), (16, 1), (16, 30)):
         assert tick(*now) == 0
     assert out == [] and state(f)[1] == T(15, 50)
+
+
+def test_somebody_says_it_is_back(club, out):
+    """The landing was not heard. The person flying or an admin can say so, for a calendar's flight too."""
+    f = flight(club.a, member=club.owner)
+    f.source = "some calendar"
+    f.starts_at, f.ends_at, f.departed_at = (datetime.utcnow() - timedelta(minutes=m) for m in (120, 20, 110))
+    f.overdue_sent_at = f.ends_at
+    db.commit()
+    url = f"/api/org/flights/{f.id}/back"
+    shown = lambda who: next(x for x in page(who, -1, 2)["flights"] if x["id"] == str(f.id))
+    assert (shown(OWNER)["status"], shown(OWNER)["can_mark_back"], shown(CFI)["can_mark_back"]) == ("overdue", True, False)
+    assert call(CFI, "POST", url).status_code == 403
+    assert call(OWNER, "POST", url).json() == {"ok": True}
+    assert (shown(OWNER)["status"], shown(OWNER)["can_mark_back"]) == ("back", False)
+    assert call(OWNER, "POST", url).status_code == 400
+    db.refresh(f)
+    assert not flights.back_due(f, datetime.utcnow() + timedelta(minutes=10)), "no alert says it again"
 
 
 def test_never_seen_leaving_says_nothing(club, out):

@@ -44,6 +44,7 @@ sentry_sdk.init(
     integrations=[FastApiIntegration(), SqlalchemyIntegration()],
     traces_sample_rate=0.2,
     send_default_pii=False,
+    max_request_body_size="never",      # what people send holds phone numbers, codes and private calendar links
 )
 
 from database import get_db, engine, Base, SessionLocal

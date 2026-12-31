@@ -16,7 +16,7 @@ SCHEDULE_REPEAT_MINUTES = 10
 ADMINS_ONLY = ("invited",)          # carries somebody's email address
 
 KINDS = ("claimed", "released", "acked", "duty_on", "duty_off", "joined", "left", "removed", "invited",
-         "role_changed", "schedule_changed", "renamed", "flight_added", "flight_changed", "flight_cancelled",
+         "role_changed", "schedule_changed", "renamed", "flight_added", "flight_changed", "flight_cancelled", "flight_back",
          "calendar_added", "calendar_removed")
 
 

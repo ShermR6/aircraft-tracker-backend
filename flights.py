@@ -605,6 +605,29 @@ def cancel(db, flight: OrgFlight, now: datetime = None) -> None:
     db.flush()
 
 
+def mark_back(db, ws, org, flight_id: str, now: datetime = None) -> OrgFlight:
+    """Somebody says it is back: a landing can go unheard. Also for a flight
+    from a calendar, as this changes nothing in the booking. No alert follows."""
+    now = now or datetime.utcnow()
+    schedule.lock(db, org)
+    try:
+        key = uuid.UUID(str(flight_id))
+    except ValueError:
+        key = None
+    flight = db.query(OrgFlight).filter(
+        OrgFlight.id == key, OrgFlight.org_id == org.id, OrgFlight.cancelled_at.is_(None),
+    ).populate_existing().first() if key else None
+    if flight is None:
+        raise orgs.OrgError(404, "That flight has already been changed or deleted. Reload the page.")
+    if ws.role == "member" and flight.member_id != my_id(db, org, ws.person):
+        raise orgs.OrgError(403, "Only an admin or the person flying can say it is back.")
+    if flight.departed_at is None or flight.returned_at is not None:
+        raise orgs.OrgError(400, "That flight isn't out any more. Reload the page.")
+    flight.returned_at = flight.back_sent_at = now
+    db.flush()
+    return flight
+
+
 def described(db, org, flight: OrgFlight) -> Tuple[str, Optional[str]]:
     """(its aircraft, who is flying), for the activity list."""
     return db.query(Aircraft.tail_number).filter(Aircraft.id == flight.aircraft_id).scalar(), _who(flight, _names(db, org))
@@ -663,6 +686,7 @@ def _json(f, tail: str, ws, me, names: dict, calendars: dict, after: timedelta, 
         "ends_next_day": schedule.local_date(f.ends_at, tz) > day, "note": f.note,
         "source": APP if f.source == APP else "calendar", "calendar": calendars.get(f.source),
         "status": status(f, after, now), "can_change": _may_change(f, ws, me, after, now),
+        "can_mark_back": status(f, after, now) == "overdue" and (ws.role != "member" or (me is not None and f.member_id == me)),
         "due_at": _iso(f.ends_at + after), "departed_at": _iso(f.departed_at), "returned_at": _iso(f.returned_at),
     }
 

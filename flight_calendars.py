@@ -80,7 +80,7 @@ def person_finder(people: list):
         for name in (" ".join(words), f"{words[-1]}, {' '.join(words[:-1])}"):
             names[name] = None if name in names else m.id      # two people with one name: nobody can tell
     names = {n: i for n, i in names.items() if i is not None}
-    email_re = re.compile(r"[^\s@<>\"'(),;:]+@[^\s@<>\"'(),;:]+[^\s@<>\"'(),;:.]")
+    email_re = re.compile(r"(?<![^\s@<>\"'(),;:])[^\s@<>\"'(),;:]{1,64}@[^\s@<>\"'(),;:]{1,254}(?<!\.)")
     name_re = re.compile(r"(?<!\w)(?:" + "|".join(re.escape(n) for n in sorted(names, key=len, reverse=True)) + r")(?!\w)") if names else None
 
     def in_text(text: str):
