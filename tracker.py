@@ -27,6 +27,7 @@ import heard
 import airports
 import arrivals
 import eta
+import flights
 import flight_phase
 import pressure
 import tracker_memory
@@ -978,6 +979,7 @@ class CloudAircraftTracker:
         self.user_trackers: Dict[str, UserTracker] = {}
         self.running = False
         self.task = None
+        self.flights_task = None
         self.sms_stop_last_sent_date = None
         self.whatsapp_stop_last_sent_date = None
         self._discord_last_sent: Dict[str, float] = {}  # webhook_url → last send timestamp
@@ -1173,6 +1175,7 @@ class CloudAircraftTracker:
         60 s, whatever the cycle."""
         import time as _time
         last_save = last_escalation = 0.0
+        flights_minute = None
         pressure_task = None
         while self.running:
             started = _time.monotonic()
@@ -1191,6 +1194,11 @@ class CloudAircraftTracker:
                         spot for t in list(self.user_trackers.values())
                         for spot in [(t.config['airspace']['center_lat'], t.config['airspace']['center_lon'])]
                         + [(a['lat'], a['lon']) for a in t.config['airspace'].get('away') or ()]]))
+                # Overdue flights, once each minute as it begins. On the side
+                # too, and never two at once: see flights.watch.
+                if flights_minute != int(_time.time() // 60) and (self.flights_task is None or self.flights_task.done()):
+                    flights_minute = int(_time.time() // 60)
+                    self.flights_task = asyncio.create_task(flights.watch(self, SessionLocal))
                 if started - last_escalation >= 60:
                     last_escalation = started
                     await self.run_escalation_check()
@@ -1533,6 +1541,7 @@ class CloudAircraftTracker:
                   if n.get('type') in ('landing', 'takeoff') and not n.get('airport')]
         if not events:
             return
+        flights.note(user_id, events)
         db = None
         try:
             db = SessionLocal()
@@ -1622,7 +1631,7 @@ class CloudAircraftTracker:
                     alert_type = notification['type']
                     template = alert_settings.get(alert_type, self.get_default_template(alert_type))
                     message = self.format_message(template, notification)
-                    if notification['tail'] in claimed:
+                    if notification['tail'] in claimed and not notification.get('message'):
                         message += f" (claimed by {claimed[notification['tail']]})"
                     shared = routed_integrations(integrations, routing, alert_type)
                     for integration in shared:
@@ -1638,7 +1647,7 @@ class CloudAircraftTracker:
                             status='limit' if capped else ('sent' if success else 'failed'),
                             sent_at=datetime.utcnow()
                         ))
-                    if people and people.members:
+                    if people and people.everyone:
                         await self.send_to_members(db, user.id, tier, people, notification['tail'], alert_type, message, shared)
 
             db.commit()
@@ -1944,6 +1953,8 @@ class CloudAircraftTracker:
 
     def format_message(self, template: str, notification: dict) -> str:
         """Format message from template"""
+        if notification.get('message'):
+            return notification['message']      # already worded: flights.py
         tail = notification.get('tail', 'N/A')
         # Use the alert threshold distance (e.g. "2nm" -> "2") instead of actual distance
         alert_type = notification.get('type', '')

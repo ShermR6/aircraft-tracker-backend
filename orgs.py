@@ -32,8 +32,9 @@ from typing import List, Optional
 from sqlalchemy.exc import IntegrityError
 
 import activity
+import flights
 import schedule
-from alert_rules import _ALERT_TYPE_RE, normalize_alert_type, send_channels_for_tier
+from alert_rules import ALWAYS_SEND, _ALERT_TYPE_RE, normalize_alert_type, send_channels_for_tier
 from models import Aircraft, OrgClaim, OrgInvite, OrgMember, Organization, User
 from plans import member_limit, plan_tier
 
@@ -114,9 +115,12 @@ def person_name(user) -> str:
 # letters, digits, spaces, apostrophes and hyphens are kept. No periods at
 # all: any run of them between words can make a domain ("evil..example").
 def message_name(user) -> str:
-    kept = "".join(c for c in person_name(user) if c.isprintable() and (c.isalnum() or c in " '-"))
-    name = " ".join(kept.split())[:40].strip()
-    return name or "a member"
+    return message_text(person_name(user)) or "a member"
+
+
+def message_text(text: str) -> str:
+    kept = "".join(c for c in text if c.isprintable() and (c.isalnum() or c in " '-"))
+    return " ".join(kept.split())[:40].strip()
 
 
 def org_name(org, account) -> str:
@@ -284,11 +288,13 @@ def forget_user(db, user) -> None:
     owns goes with it: its members are back in their own accounts."""
     for member in db.query(OrgMember).filter(OrgMember.user_id == user.id).all():
         schedule.forget(db, member.org_id, member.id)
+        flights.forget_member(db, member, "Former member")
     db.query(OrgMember).filter(OrgMember.user_id == user.id).delete()
     org = org_of(db, user)
     activity.forget_user(db, user, org)
     if org is not None:
         schedule.forget(db, org.id)
+        flights.forget_org(db, org.id)
         db.query(OrgInvite).filter(OrgInvite.org_id == org.id).delete()
         db.query(OrgMember).filter(OrgMember.org_id == org.id).delete()
         db.delete(org)
@@ -357,8 +363,9 @@ def _address(kind: str, config: dict) -> str:
 def load_people(db, account_id, tier: str) -> SimpleNamespace:
     """Everyone with alerts of their own in this account's organization, read
     once per batch of alerts. Whatever goes wrong here, the shared channels
-    must still be sent, so it answers "nobody" instead of raising."""
-    nobody = SimpleNamespace(members=[], ids={}, channels=())
+    must still be sent, so it answers "nobody" instead of raising. `everyone`
+    is for ALWAYS_SEND: also those off duty when only people on duty are told."""
+    nobody = SimpleNamespace(members=[], everyone=[], ids={}, channels=())
     try:
         channels = [c for c in send_channels_for_tier(tier) if c in ("email", "sms")]
         if not channels:
@@ -370,15 +377,16 @@ def load_people(db, account_id, tier: str) -> SimpleNamespace:
         # A plan that dropped to a smaller one alerts as many people as it covers.
         limit = member_limit(tier)
         members = [(m, u) for m, u in members[:limit] if not m.muted and (m.email_on or m.sms_on)]
+        everyone = members
         if members and org.duty_only:
             now = datetime.utcnow()
             hours = schedule.load(db, org, now)
             members = [(m, u) for m, u in members if schedule.status(hours, m.id, now).on]
-        if not members:
+        if not everyone:
             return nobody
         ids = {a.tail_number: str(a.id) for a in db.query(Aircraft).filter(
             Aircraft.user_id == account_id, Aircraft.active == True).all()}  # noqa: E712
-        return SimpleNamespace(members=members, ids=ids, channels=channels)
+        return SimpleNamespace(members=members, everyone=everyone, ids=ids, channels=channels)
     except Exception as e:
         print(f"Members' own alerts not read: {type(e).__name__}: {e}")
         db.rollback()
@@ -393,7 +401,7 @@ def targets(people, tail: str, alert_type: str, shared=()) -> List[SimpleNamespa
     aircraft_id = people.ids.get(tail)
     told = {_address(i.type, i.config) for i in shared}
     out = []
-    for member, user in people.members:
+    for member, user in people.everyone if kind_of in ALWAYS_SEND else people.members:
         if member.aircraft_ids is not None and aircraft_id not in member.aircraft_ids:
             continue
         if kind_of in (member.off_types or []):

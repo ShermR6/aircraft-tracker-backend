@@ -108,9 +108,9 @@ def test_a_stranger_sees_nothing_of_it():
 
 # Every website route that changes the account, whatever it is: a plain member
 # is refused before the route runs. Their own things are the exceptions: their
-# alerts and duty, and claims (anyone can say "I have this one").
+# alerts and duty, claims (anyone can say "I have this one") and flights (see test_flights.py).
 OWN = {"/api/org/join", "/api/org/leave", "/api/org/my-alerts", "/api/org/my-alerts/test", "/api/org/my-duty",
-       "/api/org/claims", "/api/org/claims/{claim_id}"}
+       "/api/org/claims", "/api/org/claims/{claim_id}", "/api/org/flights", "/api/org/flights/{flight_id}"}
 
 
 def _changes_the_account():

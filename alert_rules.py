@@ -53,7 +53,9 @@ def send_channels_for_tier(tier: str) -> List[str]:
 
 # ── Per-event routing ────────────────────────────────────────────────────────
 
-_ALERT_TYPE_RE = re.compile(r"^(\d+(\.\d+)?nm|landing|takeoff)$")
+# Sent in quiet hours too, and to people who are not on duty.
+ALWAYS_SEND = {"overdue"}
+_ALERT_TYPE_RE = re.compile(r"^(\d+(\.\d+)?nm|landing|takeoff|overdue)$")
 
 
 def normalize_alert_type(alert_type) -> str:

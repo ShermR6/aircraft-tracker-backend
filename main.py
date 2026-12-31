@@ -48,6 +48,9 @@ sentry_sdk.init(
 
 from database import get_db, engine, Base, SessionLocal
 import activity
+import flight_calendars
+import flights
+import flights_api
 import schedule
 import orgs
 from models import User, License, Aircraft, AlertSetting, Integration, AirportConfig, SavedLocation, Team, TeamMember, TeamChannel, TeamAircraft, TeamAirportConfig, TeamAlertSetting, TeamInviteToken, TeamRole, AircraftClaim, TeamShift, TeamShiftMember, TeamDutyOverride, ExpectedArrival, EscalationConfig, AlertEscalation
@@ -1842,6 +1845,7 @@ async def delete_aircraft(
     if not aircraft:
         raise HTTPException(status_code=404, detail="Aircraft not found")
     
+    flights.forget_aircraft(db, aircraft.id)
     db.delete(aircraft)
     db.commit()
     
@@ -2701,6 +2705,9 @@ async def clear_shifts(member_id: str, person: User = Depends(get_person), db: S
     return _saved_schedule(db, org.id, person, [name])
 
 
+flights_api.add_routes(app, get_person, get_db, limiter)
+
+
 def _claim_json(c, aircraft, who, person) -> dict:
     return {"id": str(c.id), "aircraft_id": str(aircraft.id), "tail_number": aircraft.tail_number,
             "by": orgs.person_name(who), "yours": who.id == person.id,
@@ -2838,6 +2845,7 @@ async def leave_org(person: User = Depends(get_person), db: Session = Depends(ge
         raise HTTPException(status_code=400, detail="You own this organization, so you can't leave it.")
     _, member = _own_membership(db, person)
     schedule.forget(db, ws.org.id, member.id)
+    flights.forget_member(db, member, orgs.person_name(person))
     orgs.drop_claims(db, ws.account.id, person.id)
     db.delete(member)
     activity.record(db, ws.org.id, "left", person)
@@ -2880,6 +2888,7 @@ async def remove_member(member_id: str, person: User = Depends(get_person), db: 
     them = db.query(User).filter(User.id == member.user_id).first()
     activity.record(db, member.org_id, "removed", person, about=orgs.person_name(them))
     schedule.forget(db, member.org_id, member.id)
+    flights.forget_member(db, member, orgs.person_name(them))
     orgs.drop_claims(db, ws.account.id, member.user_id)
     db.delete(member)
     db.commit()
@@ -4637,6 +4646,7 @@ async def startup_event():
         logger.error("Error loading users on startup: %s", e)
     finally:
         db.close()
+    flight_calendars.start(tracker, SessionLocal)
 
     logger.info("FinalPing Cloud Backend ready!")
 
@@ -6007,4 +6017,6 @@ async def shutdown_event():
     await tracker.stop()
     from tracker import save_memory
     save_memory(tracker.user_trackers)
+    await flight_calendars.stop()
+    await flights.finish(tracker)
     logger.info("Shutdown complete")
