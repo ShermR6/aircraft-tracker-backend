@@ -464,6 +464,61 @@ class OrgDutyOff(Base):
     until = Column(DateTime, nullable=False)
 
 
+class OrgFlight(Base):
+    """An aircraft booked for a while, and what was seen of it. Added in the
+    app, or read from a linked calendar. Times are UTC. See flights.py."""
+    __tablename__ = "org_flights"
+    __table_args__ = (UniqueConstraint("source", "external_id", name="uq_org_flight_event"),
+                      Index("ix_org_flights_org_start", "org_id", "starts_at"))
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    org_id = Column(UUID(as_uuid=True), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False)
+    aircraft_id = Column(UUID(as_uuid=True), ForeignKey("aircraft.id", ondelete="CASCADE"), nullable=False, index=True)
+    member_id = Column(UUID(as_uuid=True), ForeignKey("org_members.id", ondelete="SET NULL"), nullable=True, index=True)
+    title = Column(String(120), nullable=True)        # who, when that is no member
+    starts_at = Column(DateTime, nullable=False)
+    ends_at = Column(DateTime, nullable=False, index=True)
+    note = Column(String(200), nullable=True)
+    source = Column(String(36), nullable=False, default="app")   # or the calendar's id
+    external_id = Column(String(80), nullable=True)   # which event of that calendar
+    cancelled_at = Column(DateTime, nullable=True)
+    departed_at = Column(DateTime, nullable=True)
+    returned_at = Column(DateTime, nullable=True)
+    overdue_sent_at = Column(DateTime, nullable=True)
+    back_sent_at = Column(DateTime, nullable=True)
+    changed_at = Column(DateTime, nullable=False, default=datetime.utcnow)   # when its times were last set
+    created_by = Column(UUID(as_uuid=True), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class OrgCalendar(Base):
+    """A calendar flights are read from. See flight_calendars.py."""
+    __tablename__ = "org_calendars"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    org_id = Column(UUID(as_uuid=True), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True)
+    name = Column(String(80), nullable=False)
+    url = Column(Text, nullable=False)                # a private link: never sent out or logged
+    # All its events are flights of this aircraft. None: found by tail number.
+    aircraft_id = Column(UUID(as_uuid=True), ForeignKey("aircraft.id", ondelete="CASCADE"), nullable=True)
+    added_by = Column(UUID(as_uuid=True), nullable=True)
+    checked_at = Column(DateTime, nullable=True)      # last tried, whether or not it worked
+    last_ok_at = Column(DateTime, nullable=True)
+    last_error = Column(String(200), nullable=True)
+    matched = Column(Integer, nullable=False, default=0)
+    skipped = Column(Integer, nullable=False, default=0)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class OrgFlightSettings(Base):
+    """How long after the end of a flight its overdue alert goes out."""
+    __tablename__ = "org_flight_settings"
+
+    org_id = Column(UUID(as_uuid=True), ForeignKey("organizations.id", ondelete="CASCADE"), primary_key=True)
+    overdue_after_min = Column(Integer, nullable=False, default=0)
+    changed_at = Column(DateTime, nullable=True)
+
+
 class OrgInvite(Base):
     """An emailed invite. Only a hash of the link's token is kept."""
     __tablename__ = "org_invites"

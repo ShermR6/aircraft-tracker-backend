@@ -53,8 +53,10 @@ def send_channels_for_tier(tier: str) -> List[str]:
 
 # ── Per-event routing ────────────────────────────────────────────────────────
 
-EMERGENCY = "emergency"         # an emergency squawk (squawk.py)
-_ALERT_TYPE_RE = re.compile(r"^(\d+(\.\d+)?nm|landing|takeoff|emergency)$")
+# Sent in quiet hours too, and to people who are not on duty: an emergency
+# squawk (squawk.py) and an overdue flight (flights.py).
+ALWAYS_SEND = {"emergency", "overdue"}
+_ALERT_TYPE_RE = re.compile(r"^(\d+(\.\d+)?nm|landing|takeoff|emergency|overdue)$")
 
 
 def normalize_alert_type(alert_type) -> str:
