@@ -31,7 +31,7 @@ import flight_phase
 import pressure
 import tracker_memory
 from arrivals import rearm_at
-from alert_rules import send_channels_for_tier, routed_integrations, approach_headings, heading_allowed
+from alert_rules import send_channels_for_tier, routed_integrations, switched_off, approach_headings, heading_allowed
 from models import read_optional_column
 import orgs
 from plans import live_license, plan_tier, sms_limit, sms_over_limit, sms_sent_this_month, tracked_aircraft_limit
@@ -1572,6 +1572,15 @@ class CloudAircraftTracker:
             _db.close()
         return [n for n in notifications if id(n) not in drop]
 
+    def quiet_now(self, user_id: str) -> bool:
+        """Whether quiet hours hold this account's alerts back right now."""
+        try:
+            tracker = self.user_trackers.get(user_id)
+            return bool(tracker and tracker.in_quiet_hours())
+        except Exception as e:
+            print(f"Quiet hours not read: {type(e).__name__}")
+            return False
+
     async def send_notifications(self, user_id: str, notifications: List[dict]):
         """Send notifications via configured integrations"""
         db = SessionLocal()
@@ -1638,7 +1647,8 @@ class CloudAircraftTracker:
                             status='limit' if capped else ('sent' if success else 'failed'),
                             sent_at=datetime.utcnow()
                         ))
-                    if people and people.members:
+                    # Off in every channel on the Alerts page is off for everyone.
+                    if people and people.members and not switched_off(integrations, routing, alert_type):
                         await self.send_to_members(db, user.id, tier, people, notification['tail'], alert_type, message, shared)
 
             db.commit()

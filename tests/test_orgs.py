@@ -386,6 +386,37 @@ def test_members_get_what_they_asked_for(outbox):
     assert outbox == [("discord", "discord")]
 
 
+def test_an_event_off_in_every_channel_is_off_for_everyone(outbox):
+    fleet()
+    discord, slack = api._integration("discord"), api._integration("slack")
+    join()
+    prefs(email_on=True)
+    route = lambda r: call(OWNER, "PUT", "/api/settings/routing", {"routing": r})  # noqa: E731
+    assert route({"takeoff": [discord]}).status_code == 200
+    fire("takeoff")                                          # off in one channel only
+    assert sorted(outbox) == [("email", "other@example.com"), ("slack", "slack")]
+    outbox.clear()
+    route({"takeoff": [discord, slack]})
+    fire("takeoff")
+    assert outbox == []
+    receiver = {"type": "takeoff", "tail": "N100FP", "distance": 1, "altitude": 900, "speed": 70}
+    assert call(OWNER, "POST", "/api/ground/ingest", receiver).json()["alerts_sent"] == 0
+    assert outbox == []
+    fire("landing")                                          # the rest goes on
+    assert len(outbox) == 3
+    outbox.clear()
+    route({})
+    fire("takeoff")
+    assert len(outbox) == 3
+    # A paused channel does not count, and with none left people still get their own.
+    outbox.clear()
+    route({"takeoff": [discord]})
+    call(OWNER, "PUT", f"/api/integrations/{discord}", {"enabled": False})
+    call(OWNER, "PUT", f"/api/integrations/{slack}", {"enabled": False})
+    fire("takeoff")
+    assert outbox == [("email", "other@example.com")]
+
+
 def test_logs_say_who_was_told(outbox):
     fleet()
     join()

@@ -277,6 +277,35 @@ def test_saving_rings_keeps_a_custom_takeoff_message():
     assert kinds == {"takeoff", "landing"}
 
 
+def test_a_removed_ring_takes_its_switches_and_message_with_it():
+    client.post("/api/airport/config", json=AIRPORT)
+    client.post("/api/airport/config", json={"alert_distances_nm": [15, 10, 5, 2]})
+    a = _integration("discord")
+    _shared.add(Aircraft(user_id=USER_ID, tail_number="N172AK", icao24="abc123", alert_distances=[10.0, 3.0]))
+    _shared.commit()
+    off = {k: [a] for k in ("15nm", "10nm", "5nm", "3nm", "takeoff")}
+    client.put("/api/settings/routing", json={"routing": off})
+    for kind in ("15nm", "10nm", "3nm"):
+        client.post("/api/settings/alerts", json={"alert_type": kind, "enabled": True, "message_template": "{tail}"})
+    client.post("/api/airport/config", json={"alert_distances_nm": [5, 2]})
+    # 10 and 3 nm are still that aircraft's own rings.
+    assert set(client.get("/api/settings/routing").json()["routing"]) == {"10nm", "5nm", "3nm", "takeoff"}
+    assert {s["alert_type"] for s in client.get("/api/settings/alerts").json()} == {"10nm", "3nm"}
+    client.post("/api/airport/config", json={"alert_distances_nm": [15, 5, 2]})
+    assert "15nm" not in client.get("/api/settings/routing").json()["routing"]
+
+
+def test_the_app_can_tell_quiet_hours_are_on():
+    client.post("/api/airport/config", json=AIRPORT)
+    assert client.get("/api/airport/config").json()["quiet_now"] is False
+    client.post("/api/airport/config", json={"quiet_hours_enabled": True, "quiet_hours_start": "00:00", "quiet_hours_end": "23:59"})
+    _shared.add(Aircraft(user_id=USER_ID, tail_number="N172AK", icao24="abc123"))
+    _shared.commit()
+    asyncio.run(main.tracker.update_user_aircraft(str(USER_ID), _shared))
+    assert client.get("/api/airport/config").json()["quiet_now"] is True
+    main.tracker.user_trackers.pop(str(USER_ID))
+
+
 # ── a database where migrate_web_app.py has not run ──────────────────────────
 
 def test_everything_the_desktop_uses_works_without_the_new_columns(monkeypatch):

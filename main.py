@@ -65,7 +65,7 @@ from schemas import (
 from tracker import CloudAircraftTracker
 from airports import clean_idents
 from alert_rules import (
-    PLAN_CHANNELS, send_channels_for_tier, routed_integrations, clean_routing, prune_routing,
+    PLAN_CHANNELS, send_channels_for_tier, routed_integrations, clean_routing, prune_routing, switched_off, ring_types,
     clean_headings, reconcile_headings, clean_gs_stats,
 )
 from models import read_optional_column
@@ -819,9 +819,9 @@ async def ground_ingest(
         return {"message": "No integrations configured", "alerts_sent": 0}
 
     # Per-event routing: skip the integrations switched off for this alert type.
-    integrations = routed_integrations(
-        integrations, read_optional_column(db, current_user, "routing"), alert_type
-    )
+    routing = read_optional_column(db, current_user, "routing")
+    off_for_all = switched_off(integrations, routing, alert_type)
+    integrations = routed_integrations(integrations, routing, alert_type)
 
     alert_settings = {
         s.alert_type: s.message_template
@@ -870,7 +870,8 @@ async def ground_ingest(
                 alerts_sent += 1
         except Exception as e:
             logger.error("Ground ingest send error: %s", e)
-    alerts_sent += await tracker.send_to_members(db, current_user.id, tier, people, tail, alert_type, message, integrations)
+    if not off_for_all:
+        alerts_sent += await tracker.send_to_members(db, current_user.id, tier, people, tail, alert_type, message, integrations)
 
     db.commit()
 
@@ -2148,6 +2149,7 @@ async def get_airport_config(
         "quiet_hours_enabled": config.quiet_hours_enabled,
         "quiet_hours_start": config.quiet_hours_start,
         "quiet_hours_end": config.quiet_hours_end,
+        "quiet_now": tracker.quiet_now(str(current_user.id)),
         "created_at": config.created_at,
         "updated_at": config.updated_at
     }
@@ -2270,6 +2272,16 @@ async def save_airport_config(
             # Takeoff was missing here, so a custom takeoff message was deleted
             # every time the rings were saved.
             valid_types.add("takeoff")
+            # Rings one aircraft has of its own are still in use.
+            for (own,) in db.query(Aircraft.alert_distances).filter(Aircraft.user_id == current_user.id).all():
+                valid_types |= ring_types(own)
+            # A removed ring takes its switches with it: added again later, it
+            # starts on in every channel like any new one.
+            _routing = read_optional_column(db, current_user, "routing") or {}
+            _in_use = valid_types | {k for k in _routing if not k.endswith("nm")}
+            _pruned = prune_routing(_routing, valid_alert_types=_in_use)
+            if _pruned != _routing:
+                current_user.routing = _pruned or None
             existing_settings = db.query(AlertSetting).filter(
                 AlertSetting.user_id == current_user.id
             ).all()
@@ -2988,10 +3000,15 @@ async def get_notification_stats(
         NotificationLog.user_id == current_user.id
     ).count()
 
+    # Every kind ever sent, to filter by: one switched off or a ring removed
+    # since is still in the history.
+    types = [t for (t,) in db.query(NotificationLog.alert_type).filter(NotificationLog.user_id == current_user.id).distinct()]
+
     return {
         "today": today_count,
         "this_week": week_count,
         "total": total_count,
+        "types": sorted(types),
     }
 
 
