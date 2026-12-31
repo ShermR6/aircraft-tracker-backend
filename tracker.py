@@ -34,6 +34,7 @@ from arrivals import rearm_at
 from alert_rules import send_channels_for_tier, routed_integrations, approach_headings, heading_allowed
 from models import read_optional_column
 import orgs
+import phone_verify
 from plans import live_license, plan_tier, sms_limit, sms_over_limit, sms_sent_this_month, tracked_aircraft_limit
 
 
@@ -1608,6 +1609,7 @@ class CloudAircraftTracker:
                 ]
                 # Members' own phones and addresses, on top of the shared channels.
                 people = orgs.load_people(db, user.id, tier) if user else None
+                proved = phone_verify.shared_numbers(db, user.id) if any(i.type in phone_verify.TEXT_CHANNELS for i in integrations) else set()
                 # Say who has claimed an aircraft. Never a reason not to send.
                 try:
                     claimed = orgs.claimed_by_tail(db, user.id) if user else {}
@@ -1628,17 +1630,20 @@ class CloudAircraftTracker:
                     for integration in shared:
                         # Texts cost money per message: each account has a monthly allowance.
                         capped = integration.type == 'sms' and sms_over_limit(db, user.id, tier=tier)
-                        success = False if capped else await self.send_via_integration(integration, message)
+                        # Nothing is texted to a number nobody proved is theirs.
+                        unverified = phone_verify.blocks(integration, proved)
+                        success = False if capped or unverified else await self.send_via_integration(integration, message)
                         db.add(NotificationLog(
                             user_id=user_id,
                             aircraft_tail=notification['tail'],
                             alert_type=alert_type,
                             message=message,
                             integration_type=integration.type,
-                            status='limit' if capped else ('sent' if success else 'failed'),
+                            status='unverified' if unverified else 'limit' if capped else ('sent' if success else 'failed'),
                             sent_at=datetime.utcnow()
                         ))
                     if people and people.members:
+                        shared = [i for i in shared if not phone_verify.blocks(i, proved)]
                         await self.send_to_members(db, user.id, tier, people, notification['tail'], alert_type, message, shared)
 
             db.commit()
@@ -1653,7 +1658,7 @@ class CloudAircraftTracker:
         wanted = orgs.targets(people, tail, alert_type, shared)
         if not wanted:
             return 0
-        texts = [t for t in wanted if t.type == "sms"]
+        texts = [t for t in wanted if t.type == "sms" and t.verified]
         emails = [t for t in wanted if t.type == "email"]
         left = 0
         if texts:
@@ -1665,7 +1670,8 @@ class CloudAircraftTracker:
             *(self.send_via_integration(t, message) for t in now_texts),
             return_exceptions=True,
         )
-        status = {id(t): "limit" for t in texts[left:]}
+        status = {id(t): "unverified" for t in wanted if not t.verified}
+        status.update({id(t): "limit" for t in texts[left:]})
         status.update({id(t): "sent" if results[0] is True else "failed" for t in emails})
         status.update({id(t): "sent" if r is True else "failed" for t, r in zip(now_texts, results[1:])})
         for t in wanted:
@@ -1999,7 +2005,7 @@ class CloudAircraftTracker:
             else:
                 return False
         except Exception as e:
-            print(f"Error sending via {integration.type}: {e}")
+            print(f"Error sending via {integration.type}: {type(e).__name__}")
             return False
 
     async def send_discord(self, config: dict, message: str) -> bool:
@@ -2161,7 +2167,7 @@ class CloudAircraftTracker:
                     return True
                 else:
                     error = await response.text()
-                    print(f"Twilio SMS error: {error}")
+                    print(f"Twilio SMS error: {response.status}, {phone_verify.twilio_error(error)}")
                     return False
 
     async def send_whatsapp(self, config: dict, message: str) -> bool:
@@ -2201,7 +2207,7 @@ class CloudAircraftTracker:
                     return True
                 else:
                     error = await response.text()
-                    print(f"Twilio WhatsApp error: {error}")
+                    print(f"Twilio WhatsApp error: {response.status}, {phone_verify.twilio_error(error)}")
                     return False
 
     async def send_google_chat(self, config: dict, message: str) -> bool:

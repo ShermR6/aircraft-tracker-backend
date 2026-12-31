@@ -353,6 +353,38 @@ class OrgMember(Base):
     on_duty_until = deferred(Column(DateTime, nullable=True))  # on duty while this is in the future (deferred: see duty_only)
 
 
+class PhoneVerification(Base):
+    """A phone number for one use, and whether whoever typed it proved it is
+    theirs by sending back a code (phone_verify.py)."""
+    __tablename__ = "phone_verifications"
+    __table_args__ = (UniqueConstraint("user_id", "shared", "phone", name="uq_phone_verification"),)
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    # Whose alerts go there: the person's own or, with `shared`, the account's text channel.
+    user_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    shared = Column(Boolean, nullable=False, default=False)
+    phone = Column(String(20), nullable=False, index=True)
+    code_hash = Column(String(64), nullable=True)     # keyed; None: no code that can still be used
+    sent_at = Column(DateTime, nullable=True)
+    expires_at = Column(DateTime, nullable=True)
+    attempts = Column(Integer, nullable=False, default=0)
+    verified_at = Column(DateTime, nullable=True)     # None: not verified
+    verified_by = Column(UUID(as_uuid=True), nullable=True)   # who typed the code; None also once they left
+
+
+class PhoneEvent(Base):
+    """A code sent to a number (kept two days, for the limits), or a number
+    that texted STOP (kept until it texts START). Numbers only as a keyed
+    hash. Not tied to accounts: deleting one resets nothing."""
+    __tablename__ = "phone_events"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    kind = Column(String(10), nullable=False)         # code, stop
+    at = Column(DateTime, nullable=False, index=True)
+    person_id = Column(UUID(as_uuid=True), nullable=True)
+    phone_hash = Column(String(64), nullable=False, index=True)
+
+
 class OrgClaim(Base):
     """Someone in an organization saying "I've got this one" about an aircraft.
     One open claim per aircraft; it ends when released or when it runs out."""

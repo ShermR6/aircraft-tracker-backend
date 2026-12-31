@@ -10,7 +10,7 @@ import orgs
 import test_gs_and_adsb_together as flying
 from models import OrgActivity, OrgClaim
 from test_api_integration import _fresh_db  # noqa: F401  (autouse: clean database per test)
-from test_orgs import CFI, OWNER, call, db, fire, fleet, invite, join, main, new_user, outbox, prefs, real_auth, text  # noqa: F401
+from test_orgs import CFI, OWNER, call, db, fire, fleet, invite, join, main, new_user, outbox, prefs, real_auth, shared_texts, text  # noqa: F401
 
 
 def feed(who=OWNER, query=""):
@@ -80,7 +80,7 @@ def test_texts_are_recorded(outbox):
     fleet()
     join()
     prefs(sms_on=True, phone="+19405551234")
-    call(OWNER, "POST", "/api/integrations", {"type": "sms", "config": {"to_phone": "+19405557777"}, "enabled": True})
+    shared_texts("+19405557777")
     fire()
     assert "ends 15 minutes after it lands for good, or in 3 hours" in text("+19405551234", "CLAIM")
     text("+19405551234", "ACK")
