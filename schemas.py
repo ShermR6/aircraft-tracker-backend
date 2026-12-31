@@ -134,6 +134,8 @@ class LiveAircraftResponse(BaseModel):
     latitude: Optional[float]
     longitude: Optional[float]
     source: Optional[str] = 'cloud'
+    squawk: Optional[str] = None     # the code last heard, "1200"
+    emergency: Optional[str] = None  # '7500', '7600' or '7700' while it squawks one, else None
 
 
 # ============================================================================
@@ -183,7 +185,7 @@ class AirportConfigResponse(BaseModel):
 
 class AlertSettingCreate(BaseModel):
     """Create alert setting"""
-    alert_type: str = Field(..., pattern=r"^(\d+nm|landing|takeoff)$")
+    alert_type: str = Field(..., pattern=r"^(\d+nm|landing|takeoff|emergency)$")
     enabled: bool = True
     message_template: str
 

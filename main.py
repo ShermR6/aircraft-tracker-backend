@@ -2281,6 +2281,7 @@ async def save_airport_config(
             # Takeoff was missing here, so a custom takeoff message was deleted
             # every time the rings were saved.
             valid_types.add("takeoff")
+            valid_types.add("emergency")
             # Rings one aircraft has of its own are still in use.
             for (own,) in db.query(Aircraft.alert_distances).filter(Aircraft.user_id == current_user.id).all():
                 valid_types |= ring_types(own)

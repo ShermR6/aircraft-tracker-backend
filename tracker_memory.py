@@ -1,7 +1,8 @@
 """What the tracker knows about each aircraft, kept through a restart.
 
 Whether an aircraft is on the ground, where it was last heard and which ring
-alerts it has had, whether it is arriving (and since when) live in memory (UserTracker). A deploy used to wipe that: on
+alerts it has had, whether it is arriving (and since when), and the emergency
+codes it squawked (squawk.py) live in memory (UserTracker). A deploy used to wipe that: on
 29 Dec 2026 four parked aircraft took off after one with no takeoff alert, and
 one was told "2 nm" on its way out.
 
@@ -50,9 +51,12 @@ def _back(v):
 
 def _snapshot(ut, icao24: str) -> Optional[dict]:
     state = ut.aircraft_state.get(icao24)
+    squawks = ut.squawks.get(icao24)
     if not state or state.get('on_ground') is None:
-        return None
+        # Never heard with a position: only its emergency codes matter.
+        return {'state': {}, 'squawk': squawks} if squawks and squawks.get('told') else None
     return {
+        'squawk': squawks,
         'state': {k: _plain(state[k]) for k in STATE_KEYS if state.get(k) is not None},
         'sent': sorted(ut.distance_alerts_sent.get(icao24) or ()),
         'pending': sorted(ut.pending_alerts.get(icao24) or ()),
@@ -120,6 +124,11 @@ def restore(owner: str, ut, now: datetime = None) -> int:
         saved = _loaded.pop((owner, icao24), None)
         if saved is None or ut.aircraft_state.get(icao24):
             continue
+        if isinstance(saved.get('squawk'), dict):
+            ut.squawks[icao24] = saved['squawk']
+            if not saved.get('state'):
+                done += 1
+                continue
         try:
             state = {k: _back(v) for k, v in saved['state'].items() if k in STATE_KEYS}
             notified = {k: _back(v) for k, v in (saved.get('notified') or {}).items()}
