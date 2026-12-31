@@ -53,7 +53,8 @@ def send_channels_for_tier(tier: str) -> List[str]:
 
 # ── Per-event routing ────────────────────────────────────────────────────────
 
-_ALERT_TYPE_RE = re.compile(r"^(\d+(\.\d+)?nm|landing|takeoff)$")
+EMERGENCY = "emergency"         # an emergency squawk (squawk.py)
+_ALERT_TYPE_RE = re.compile(r"^(\d+(\.\d+)?nm|landing|takeoff|emergency)$")
 
 
 def normalize_alert_type(alert_type) -> str:

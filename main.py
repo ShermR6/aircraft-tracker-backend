@@ -2270,6 +2270,7 @@ async def save_airport_config(
             # Takeoff was missing here, so a custom takeoff message was deleted
             # every time the rings were saved.
             valid_types.add("takeoff")
+            valid_types.add("emergency")
             existing_settings = db.query(AlertSetting).filter(
                 AlertSetting.user_id == current_user.id
             ).all()

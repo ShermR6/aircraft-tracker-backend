@@ -29,6 +29,7 @@ import arrivals
 import eta
 import flight_phase
 import pressure
+import squawk
 import tracker_memory
 from arrivals import rearm_at
 from alert_rules import send_channels_for_tier, routed_integrations, approach_headings, heading_allowed
@@ -203,14 +204,15 @@ def _seen_pos(ac: dict) -> float:
 
 def _merge_sources(adsb: dict, fia: dict) -> dict:
     """One record per aircraft: whichever source heard its position most
-    recently. Each record is marked with where it came from."""
+    recently. Each record is marked with where it came from, and carries the
+    other source's as `_also` (squawk.py reads the codes of both)."""
     merged = {}
     for icao in set(adsb) | set(fia):
         a, f = adsb.get(icao), fia.get(icao)
         if a is not None and (f is None or _seen_pos(a) <= _seen_pos(f)):
-            merged[icao] = dict(a, _src='adsb.lol')
+            merged[icao] = dict(a, _src='adsb.lol', _also=f)
         else:
-            merged[icao] = dict(f, _src='FlyItalyADSB')
+            merged[icao] = dict(f, _src='FlyItalyADSB', _also=a)
     return merged
 
 
@@ -521,6 +523,7 @@ class UserTracker:
         # fire later, once the aircraft lines up while still inside the ring.
         self.pending_alerts = {}
         self.last_notifications = {}
+        self.squawks = {}       # icao24 -> what squawk.py keeps about its codes
         # Track last date SMS/WhatsApp opt-out was appended (once per day)
         self.sms_stop_last_sent_date = None
         self.whatsapp_stop_last_sent_date = None
@@ -534,7 +537,7 @@ class UserTracker:
         forgot which rings had fired, so they could fire twice.
         """
         keep = set(self.aircraft_to_track)
-        for name in ("aircraft_state", "distance_alerts_sent", "pending_alerts", "last_notifications"):
+        for name in ("aircraft_state", "distance_alerts_sent", "pending_alerts", "last_notifications", "squawks"):
             old_map = getattr(old, name, {}) or {}
             if name == "last_notifications":
                 setattr(self, name, {k: v for k, v in old_map.items() if k.split("_", 1)[0] in keep})
@@ -1499,6 +1502,7 @@ class CloudAircraftTracker:
                                 aircraft_dict[k] = from_adsb[k]
 
                     notifications = await tracker.check_and_notify(aircraft_dict)
+                    await self._emergency_alert(user_id, tracker, icao24, adsb, ground_fix)
                     self._claims_follow_flight(user_id, notifications)
                     notifications = self._drop_recent_repeats(user_id, notifications)
                     if notifications and not tracker.in_quiet_hours():
@@ -1520,6 +1524,17 @@ class CloudAircraftTracker:
                 import traceback
                 print(f"Error tracking for user {user_id}: {e}")
                 traceback.print_exc()
+
+    async def _emergency_alert(self, user_id: str, tracker: UserTracker, icao24: str, adsb, ground_fix) -> None:
+        """An emergency squawk (squawk.py) goes out at once and on its own, so
+        quiet hours still hold everything else. Never raises."""
+        notification = squawk.check(tracker, icao24, adsb, ground_fix, datetime.utcnow())
+        if notification is None:
+            return
+        try:
+            await self.send_notifications(user_id, [notification])
+        except Exception as e:
+            print(f"Emergency alert not sent for {notification['tail']}: {type(e).__name__}")
 
     def _claims_follow_flight(self, user_id: str, notifications: List[dict]) -> None:
         """A claim ends soon after its aircraft lands at the home field and
@@ -1627,8 +1642,11 @@ class CloudAircraftTracker:
                     shared = routed_integrations(integrations, routing, alert_type)
                     for integration in shared:
                         # Texts cost money per message: each account has a monthly allowance.
-                        capped = integration.type == 'sms' and sms_over_limit(db, user.id, tier=tier)
-                        success = False if capped else await self.send_via_integration(integration, message)
+                        # An emergency is sent (and counted) beyond it.
+                        capped = (integration.type == 'sms' and alert_type != squawk.ALERT_TYPE
+                                  and sms_over_limit(db, user.id, tier=tier))
+                        success = False if capped else await self.send_via_integration(
+                            integration, squawk.text_for(integration.type, alert_type, message))
                         db.add(NotificationLog(
                             user_id=user_id,
                             aircraft_tail=notification['tail'],
@@ -1638,7 +1656,7 @@ class CloudAircraftTracker:
                             status='limit' if capped else ('sent' if success else 'failed'),
                             sent_at=datetime.utcnow()
                         ))
-                    if people and people.members:
+                    if people and people.everyone:
                         await self.send_to_members(db, user.id, tier, people, notification['tail'], alert_type, message, shared)
 
             db.commit()
@@ -1658,10 +1676,11 @@ class CloudAircraftTracker:
         left = 0
         if texts:
             db.flush()     # count the texts this batch has already sent
-            left = max(0, sms_limit(tier) - sms_sent_this_month(db, account_id))
+            left = (len(texts) if alert_type == squawk.ALERT_TYPE
+                    else max(0, sms_limit(tier) - sms_sent_this_month(db, account_id)))
         now_texts = texts[:left]
         results = await asyncio.gather(
-            self.send_email_to_each([t.config["to_email"] for t in emails], message),
+            self.send_email_to_each([t.config["to_email"] for t in emails], squawk.text_for("email", alert_type, message)),
             *(self.send_via_integration(t, message) for t in now_texts),
             return_exceptions=True,
         )
@@ -1921,6 +1940,8 @@ class CloudAircraftTracker:
 
     def get_default_template(self, alert_type: str) -> str:
         """Get default message template"""
+        if alert_type == squawk.ALERT_TYPE:
+            return squawk.TEMPLATE
         # Normalize alert_type — strip .0 from floats like "10.0nm" -> "10nm"
         normalized = alert_type
         if 'nm' in alert_type:
@@ -1944,6 +1965,8 @@ class CloudAircraftTracker:
 
     def format_message(self, template: str, notification: dict) -> str:
         """Format message from template"""
+        if notification.get('type') == squawk.ALERT_TYPE:
+            return squawk.format_message(template, notification)
         tail = notification.get('tail', 'N/A')
         # Use the alert threshold distance (e.g. "2nm" -> "2") instead of actual distance
         alert_type = notification.get('type', '')
@@ -2408,4 +2431,6 @@ class CloudAircraftTracker:
                     'longitude': None,
                 })
 
+        for entry in result:
+            entry.update(squawk.live(tracker, entry['icao24']))
         return result
