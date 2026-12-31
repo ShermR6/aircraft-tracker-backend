@@ -27,3 +27,9 @@ def test_filters_take_several_values_and_one_still_works():
     assert _tails("?aircraft=N1,N3&alert_type=10nm,5nm") == ["N1:10nm:discord", "N3:5nm:discord"]
     assert _tails("?integration=email,sms") == ["N1:landing:sms", "N2:landing:email"]
     assert _tails("?aircraft=,") == _tails()          # empty pieces are ignored
+
+
+def test_stats_list_every_kind_ever_sent():
+    _log("N1", "15nm", "discord", 60 * 24 * 90); _log("N2", "takeoff", "email", 2); _log("N1", "takeoff", "sms", 1)
+    db.commit()
+    assert client.get("/api/notifications/stats").json()["types"] == ["15nm", "takeoff"]

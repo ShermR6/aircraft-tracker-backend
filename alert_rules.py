@@ -86,6 +86,21 @@ def routed_integrations(integrations: Iterable, routing, alert_type) -> list:
     return [i for i in integrations if str(i.id) not in off_ids]
 
 
+def switched_off(integrations: Iterable, routing, alert_type) -> bool:
+    """True when this alert type is switched off in every channel there is:
+    off for the account, people's own phones and email included. `integrations`
+    are the connected ones the plan sends to. With none of those nothing has
+    been switched off, and people may still want their own.
+    The web app has the same rule: app/app/_lib/steps.ts, alertOff."""
+    integrations = list(integrations)
+    return bool(integrations) and not routed_integrations(integrations, routing, alert_type)
+
+
+def ring_types(distances: Iterable) -> set:
+    """The alert types of these rings: ["10.0", 2.5] -> {"10nm", "2.5nm"}."""
+    return {normalize_alert_type(f"{float(d)}nm") for d in distances or []}
+
+
 def clean_routing(routing, valid_integration_ids: Iterable) -> dict:
     """Sanitise a routing map sent by a client: known alert types only, the
     caller's own integration ids only, no duplicates, no empty lists."""

@@ -70,6 +70,23 @@ def test_malformed_routing_never_blocks_alerts():
     assert r.routed_integrations(ints, {"10nm": "a"}, "10nm") == ints
 
 
+def test_an_event_is_off_only_when_every_channel_has_it_off():
+    ints = _ints("a", "b")
+    assert not r.switched_off(ints, None, "takeoff")
+    assert not r.switched_off(ints, {"takeoff": ["a"]}, "takeoff")
+    assert r.switched_off(ints, {"takeoff": ["a", "b"]}, "takeoff")
+    assert not r.switched_off(ints, {"takeoff": ["a", "b"]}, "landing")
+    assert r.switched_off(ints, {"10nm": ["a", "b"]}, "10.0nm")
+    # No channel at all: nobody switched anything off.
+    assert not r.switched_off([], {"takeoff": ["a", "b"]}, "takeoff")
+    assert not r.switched_off(ints, "nonsense", "takeoff")
+
+
+def test_ring_types():
+    assert r.ring_types(["10.0", 5, 2.5]) == {"10nm", "5nm", "2.5nm"}
+    assert r.ring_types(None) == set()
+
+
 def test_clean_routing_keeps_only_own_ids_and_valid_keys():
     cleaned = r.clean_routing(
         {"10.0nm": ["a", "zzz", "a"], "landing": [], "bogus": ["a"], 5: ["a"], "takeoff": ["b"]},
