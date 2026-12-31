@@ -9,6 +9,7 @@ import uuid
 from datetime import datetime, timedelta
 
 import test_api_integration as api
+import phone_verify
 import plans
 from test_api_integration import _fresh_db  # noqa: F401  (autouse: clean database per test)
 
@@ -157,7 +158,10 @@ def _sms_logs(count, when):
 
 
 def test_texts_stop_at_the_monthly_allowance(monkeypatch):
-    api._integration("sms")
+    texts = db.get(api.Integration, uuid.UUID(api._integration("sms")))
+    texts.config = {"to_phone": "+19405551234"}
+    phone_verify._prove(db, USER_ID, USER_ID, "+19405551234", True, datetime.utcnow())
+    db.commit()
     api._integration("discord")
     _sms_logs(plans.SMS_MONTHLY_LIMIT - 1, datetime.utcnow())
     sent = []

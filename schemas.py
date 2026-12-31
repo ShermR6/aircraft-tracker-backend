@@ -221,6 +221,8 @@ class IntegrationResponse(BaseModel):
     config: Dict[str, Any]
     enabled: bool
     created_at: datetime
+    # Text channels only: whether the number was proved. Until then it gets nothing.
+    verified: Optional[bool] = None
 
 
 # ============================================================================

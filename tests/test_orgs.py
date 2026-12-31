@@ -10,6 +10,7 @@ from datetime import datetime, timedelta
 import pytest
 
 import orgs
+import phone_verify
 import plans
 import test_api_integration as api
 from models import NotificationLog, OrgInvite, OrgMember, Organization
@@ -110,7 +111,7 @@ def test_a_stranger_sees_nothing_of_it():
 # is refused before the route runs. Their own things are the exceptions: their
 # alerts and duty, and claims (anyone can say "I have this one").
 OWN = {"/api/org/join", "/api/org/leave", "/api/org/my-alerts", "/api/org/my-alerts/test", "/api/org/my-duty",
-       "/api/org/claims", "/api/org/claims/{claim_id}"}
+       "/api/org/my-alerts/phone/code", "/api/org/my-alerts/phone/verify", "/api/org/claims", "/api/org/claims/{claim_id}"}
 
 
 def _changes_the_account():
@@ -357,8 +358,23 @@ def fire(kind="landing", tail="N100FP"):
     asyncio.run(main.tracker.send_notifications(str(OWNER), [note]))
 
 
+def prove(who, phone, shared=False, account=None):
+    """As if `who` had sent the code back (test_phone_verify.py does it for real)."""
+    phone_verify._prove(db, who, account or who, phone_verify.normal(phone), shared, datetime.utcnow())
+    db.commit()
+
+
 def prefs(who=CFI, **body):
+    """Save someone's own alerts. The number, if there is one, is verified."""
+    if body.get("phone"):
+        prove(who, body["phone"])
     return call(who, "PUT", "/api/org/my-alerts", body)
+
+
+def shared_texts(phone, who=OWNER):
+    """The account's shared text channel, verified."""
+    prove(who, phone, shared=True, account=OWNER)
+    return call(OWNER, "POST", "/api/integrations", {"type": "sms", "config": {"to_phone": phone}, "enabled": True})
 
 
 def test_members_get_what_they_asked_for(outbox):
@@ -430,7 +446,7 @@ def test_logs_say_who_was_told(outbox):
 def test_nobody_is_told_twice_in_one_place(outbox):
     fleet()
     call(OWNER, "POST", "/api/integrations", {"type": "email", "config": {"to_email": "Pilot@example.com"}, "enabled": True})
-    call(OWNER, "POST", "/api/integrations", {"type": "sms", "config": {"to_phone": "+19405551234"}, "enabled": True})
+    shared_texts("+19405551234")
     prefs(OWNER, email_on=True, sms_on=True, phone="+19405551234")
     fire()
     assert sorted(outbox) == [("email", "Pilot@example.com"), ("sms", "+19405551234")]
@@ -606,7 +622,7 @@ def test_texted_commands(outbox):
 def test_the_shared_text_number_answers_but_is_nobody_in_particular(outbox):
     ids = fleet()
     join()
-    call(OWNER, "POST", "/api/integrations", {"type": "sms", "config": {"to_phone": "+19405557777"}, "enabled": True})
+    shared_texts("+19405557777")
     fire()
     assert "Acknowledged" in text("+19405557777", "ACK")
     db.expire_all()
@@ -617,19 +633,22 @@ def test_the_shared_text_number_answers_but_is_nobody_in_particular(outbox):
     assert "Nobody is on duty" in text("+19405557777", "WHOSON")
 
 
-def test_a_number_given_by_two_accounts_answers_for_neither():
+def test_typing_someone_elses_number_takes_nothing_from_them():
     join()
     prefs(phone="+19405551234")
     third = new_user("third@example.com")
-    call(third, "PUT", "/api/org/my-alerts", {"phone": "+19405551234"})
-    assert main._sms_sender("+19405551234", db) == main.SMS_AMBIGUOUS
-
-
-def test_a_number_and_another_accounts_shared_channel_answer_for_neither():
-    join()
-    prefs(phone="+19405551234")
-    third = new_user("third@example.com")
+    call(third, "PUT", "/api/org/my-alerts", {"phone": "+19405551234", "sms_on": True})
     db.add(main.Integration(id=uuid.uuid4(), user_id=third, type="sms", config={"to_phone": "+19405551234"}, enabled=True))
+    db.commit()
+    assert main._sms_sender("+19405551234", db).person.id == CFI
+
+
+def test_one_persons_number_in_two_accounts_answers_for_neither():
+    # The shared channel of their own account, and their own alerts in the one they joined.
+    join()
+    prefs(phone="+19405551234")
+    prove(CFI, "+19405551234", shared=True)
+    db.add(main.Integration(id=uuid.uuid4(), user_id=CFI, type="sms", config={"to_phone": "+19405551234"}, enabled=True))
     db.commit()
     assert main._sms_sender("+19405551234", db) == main.SMS_AMBIGUOUS
 
@@ -646,13 +665,13 @@ def test_a_badly_saved_text_channel_breaks_nobodys_commands():
     assert call(OWNER, "PUT", f"/api/integrations/{integration['id']}", {"config": "nonsense"}).status_code == 400
 
 
-def test_two_people_with_one_number_are_nobody_in_particular():
+def test_a_number_two_people_gave_is_whoevers_proved_it_last():
     fleet()
     join()
     prefs(phone="+19405551234")
     prefs(OWNER, phone="+19405551234")
-    assert main._sms_sender("+19405551234", db).person is None
-    assert "shared number" in text("+19405551234", "CLAIM N100FP")
+    assert main._sms_sender("+19405551234", db).person.id == OWNER
+    assert "claimed N100FP" in text("+19405551234", "CLAIM N100FP")
 
 
 def test_names_in_alerts_cannot_ping_or_format(monkeypatch):

@@ -32,9 +32,11 @@ from typing import List, Optional
 from sqlalchemy.exc import IntegrityError
 
 import activity
+import phone_verify
 import schedule
 from alert_rules import EMERGENCY, _ALERT_TYPE_RE, normalize_alert_type, send_channels_for_tier
 from models import Aircraft, OrgClaim, OrgInvite, OrgMember, Organization, User
+from phone_verify import PHONE_RE
 from plans import member_limit, plan_tier
 
 INVITE_DAYS = 7
@@ -52,7 +54,6 @@ MAX_INVITES_PER_DAY = 60
 
 ROLES = ("owner", "admin", "member")
 EMAIL_RE = re.compile(r"^[^\s@<>\"',;]+@[^\s@<>\"',;]+\.[^\s@<>\"',;]+$")
-PHONE_RE = re.compile(r"^\+[1-9]\d{7,14}$")
 
 
 class OrgError(Exception):
@@ -287,8 +288,11 @@ def forget_user(db, user) -> None:
     db.query(OrgMember).filter(OrgMember.user_id == user.id).delete()
     org = org_of(db, user)
     activity.forget_user(db, user, org)
+    phone_verify.forget_user(db, user.id)
     if org is not None:
         schedule.forget(db, org.id)
+        for (left,) in db.query(OrgMember.user_id).filter(OrgMember.org_id == org.id).all():
+            phone_verify.forget_member(db, left)
         db.query(OrgInvite).filter(OrgInvite.org_id == org.id).delete()
         db.query(OrgMember).filter(OrgMember.org_id == org.id).delete()
         db.delete(org)
@@ -359,7 +363,7 @@ def load_people(db, account_id, tier: str) -> SimpleNamespace:
     once per batch of alerts. Whatever goes wrong here, the shared channels
     must still be sent, so it answers "nobody" instead of raising. `everyone`
     is for an emergency: also those off duty when only people on duty are told."""
-    nobody = SimpleNamespace(members=[], everyone=[], ids={}, channels=())
+    nobody = SimpleNamespace(members=[], everyone=[], ids={}, channels=(), proved=set())
     try:
         channels = [c for c in send_channels_for_tier(tier) if c in ("email", "sms")]
         if not channels:
@@ -380,7 +384,8 @@ def load_people(db, account_id, tier: str) -> SimpleNamespace:
             return nobody
         ids = {a.tail_number: str(a.id) for a in db.query(Aircraft).filter(
             Aircraft.user_id == account_id, Aircraft.active == True).all()}  # noqa: E712
-        return SimpleNamespace(members=members, everyone=everyone, ids=ids, channels=channels)
+        proved = phone_verify.own_numbers(db, [u.id for m, u in everyone if m.sms_on])
+        return SimpleNamespace(members=members, everyone=everyone, ids=ids, channels=channels, proved=proved)
     except Exception as e:
         print(f"Members' own alerts not read: {type(e).__name__}: {e}")
         db.rollback()
@@ -390,7 +395,8 @@ def load_people(db, account_id, tier: str) -> SimpleNamespace:
 def targets(people, tail: str, alert_type: str, shared=()) -> List[SimpleNamespace]:
     """Who gets this alert on a phone or address of their own. Shaped like an
     Integration (type, config), so the same senders take it. `shared` is the
-    channels it already went to: nobody is told twice in the same place."""
+    channels it already went to: nobody is told twice in the same place.
+    `verified` is False for a phone nobody proved: it must not be texted."""
     kind_of = normalize_alert_type(alert_type)
     aircraft_id = people.ids.get(tail)
     told = {_address(i.type, i.config) for i in shared}
@@ -409,8 +415,10 @@ def targets(people, tail: str, alert_type: str, shared=()) -> List[SimpleNamespa
             where = _address(kind, config)
             if kind not in people.channels or where in told:
                 continue
-            told.add(where)
-            out.append(SimpleNamespace(type=kind, config=config, name=person_name(user)))
+            verified = kind != "sms" or (str(user.id), member.alert_phone) in people.proved
+            if verified:
+                told.add(where)
+            out.append(SimpleNamespace(type=kind, config=config, name=person_name(user), verified=verified))
     return out
 
 
@@ -425,21 +433,24 @@ def account_by_phone(db, norm_phone: str):
     """The account a member's own number gets alerts about."""
     row = (
         db.query(Organization).join(OrgMember, OrgMember.org_id == Organization.id)
-        .filter(OrgMember.alert_phone == norm_phone, OrgMember.sms_on == True)  # noqa: E712
+        .filter(OrgMember.alert_phone == norm_phone, OrgMember.sms_on == True,  # noqa: E712
+                OrgMember.user_id.in_([uuid.UUID(i) for i in phone_verify.holders(db, norm_phone, shared=False)]))
         .first()
     )
     return db.query(User).filter(User.id == row.owner_user_id).first() if row else None
 
 
 def members_by_phone(db, norm_phone: str) -> list:
-    """(OrgMember, person, account) for everyone who gave this as their own
+    """(OrgMember, person, account) for whoever verified this as their own
     number, in the organization they work in now (someone who left keeps no
-    say). Used for the commands texted back, so texts need not be on. More
-    than one means nobody can tell whose it is: numbers are not verified."""
+    say). Used for the commands texted back, so texts need not be on."""
     if not norm_phone:
         return []
     out = []
+    proved = phone_verify.holders(db, norm_phone, shared=False)
     for member in db.query(OrgMember).filter(OrgMember.alert_phone == norm_phone).order_by(OrgMember.joined_at).all():
+        if str(member.user_id) not in proved:
+            continue
         org = db.query(Organization).filter(Organization.id == member.org_id).first()
         person = db.query(User).filter(User.id == member.user_id).first()
         if org is None or person is None:

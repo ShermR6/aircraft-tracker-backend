@@ -169,6 +169,7 @@ from feeder import (  # noqa: E402
 import ground_state as _gs
 import flight_trails
 import flight_history
+import phone_verify
 
 # Website URL for syncing license status
 WEBSITE_URL = os.getenv("WEBSITE_URL", "https://finalpingapp.com")
@@ -816,6 +817,7 @@ async def ground_ingest(
 
     tier = get_user_tier(current_user, db)
     people = orgs.load_people(db, current_user.id, tier)
+    proved = phone_verify.shared_numbers(db, current_user.id)
     if not integrations and not people.members:
         return {"message": "No integrations configured", "alerts_sent": 0}
 
@@ -856,14 +858,15 @@ async def ground_ingest(
     for integration in integrations:
         try:
             capped = integration.type == "sms" and sms_over_limit(db, current_user.id, tier=tier)
-            success = False if capped else await tracker.send_via_integration(integration, message)
+            unverified = phone_verify.blocks(integration, proved)
+            success = False if capped or unverified else await tracker.send_via_integration(integration, message)
             log_entry = NotificationLog(
                 user_id=current_user.id,
                 aircraft_tail=tail,
                 alert_type=alert_type,
                 message=message,
                 integration_type=integration.type,
-                status="limit" if capped else ("sent" if success else "failed"),
+                status="unverified" if unverified else "limit" if capped else ("sent" if success else "failed"),
                 sent_at=datetime.utcnow(),
             )
             db.add(log_entry)
@@ -872,7 +875,8 @@ async def ground_ingest(
         except Exception as e:
             logger.error("Ground ingest send error: %s", e)
     if not off_for_all:
-        alerts_sent += await tracker.send_to_members(db, current_user.id, tier, people, tail, alert_type, message, integrations)
+        alerts_sent += await tracker.send_to_members(db, current_user.id, tier, people, tail, alert_type, message,
+                                                     [i for i in integrations if not phone_verify.blocks(i, proved)])
 
     db.commit()
 
@@ -2332,6 +2336,11 @@ async def delete_airport_config(
 # INTEGRATIONS (Discord, Slack, etc.)
 # ============================================================================
 
+def _number_verified(integration, proved: set) -> Optional[bool]:
+    """For a text channel, whether its number was proved. None for the others."""
+    return not phone_verify.blocks(integration, proved) if integration.type in phone_verify.TEXT_CHANNELS else None
+
+
 @app.get("/api/integrations", response_model=List[IntegrationResponse])
 async def get_integrations(
     current_user: User = Depends(get_current_user),
@@ -2344,14 +2353,16 @@ async def get_integrations(
     integrations = db.query(Integration).filter(
         Integration.user_id == current_user.id
     ).all()
-    
+    proved = phone_verify.shared_numbers(db, current_user.id)
+
     return [
         IntegrationResponse(
             id=str(i.id),
             type=i.type,
             config={} if hidden else i.config,
             enabled=i.enabled,
-            created_at=i.created_at
+            created_at=i.created_at,
+            verified=_number_verified(i, proved)
         )
         for i in integrations
     ]
@@ -2421,8 +2432,49 @@ async def create_integration(
         type=integration.type,
         config=integration.config,
         enabled=integration.enabled,
-        created_at=integration.created_at
+        created_at=integration.created_at,
+        verified=_number_verified(integration, phone_verify.shared_numbers(db, current_user.id))
     )
+
+
+def _needs_texts(db, account) -> None:
+    """No codes on a plan that has no texts to send afterwards."""
+    tier = get_user_tier(account, db)
+    if "sms" not in send_channels_for_tier(tier):
+        raise plan_refusal(tier, "Your plan does not include text messages.")
+
+
+async def _connect_texts(phone: str, account, db):
+    """The account's shared text channel now goes to this number."""
+    await create_integration(IntegrationCreate(type="sms", config={"to_phone": phone_verify.normal(phone)}), account, db)
+
+
+@app.post("/api/integrations/phone/code")
+async def send_channel_code(body: dict, current_user: User = Depends(get_current_user),
+                            person: User = Depends(get_person), db: Session = Depends(get_db)):
+    """Text a code to the number the shared text channel should go to. The
+    channel changes only once the code comes back. `verified`: none was
+    needed, and it goes there now."""
+    _needs_texts(db, current_user)
+    try:
+        done = await phone_verify.send_code(db, person.id, current_user.id, body.get("phone"), shared=True)
+    except phone_verify.PhoneError as e:
+        raise _org_error(e)
+    if done:
+        await _connect_texts(body.get("phone"), current_user, db)
+    return {"verified": done, "resend_in": phone_verify.RESEND_SECONDS}
+
+
+@app.post("/api/integrations/phone/verify")
+async def verify_channel_phone(body: dict, current_user: User = Depends(get_current_user),
+                               person: User = Depends(get_person), db: Session = Depends(get_db)):
+    _needs_texts(db, current_user)
+    try:
+        phone = phone_verify.check_code(db, person.id, current_user.id, body.get("phone"), body.get("code"), shared=True)
+    except phone_verify.PhoneError as e:
+        raise _org_error(e)
+    await _connect_texts(phone, current_user, db)
+    return {"verified": True}
 
 
 @app.post("/api/integrations/{integration_id}/test")
@@ -2441,7 +2493,9 @@ async def test_integration(
     
     if not integration:
         raise HTTPException(status_code=404, detail="Integration not found")
-    
+    if phone_verify.blocks(integration, phone_verify.shared_numbers(db, current_user.id)):
+        raise HTTPException(status_code=409, detail=phone_verify.NOT_VERIFIED)
+
     success = await tracker.send_test_notification(integration)
     
     if success:
@@ -2500,7 +2554,8 @@ async def update_integration(
         type=integration.type,
         config=integration.config,
         enabled=integration.enabled,
-        created_at=integration.created_at
+        created_at=integration.created_at,
+        verified=_number_verified(integration, phone_verify.shared_numbers(db, current_user.id))
     )
 
 
@@ -2533,6 +2588,7 @@ async def get_org(person: User = Depends(get_person), db: Session = Depends(get_
     now = datetime.utcnow()
     hours = schedule.load(db, org, now)
     people = [(m, u, schedule.status(hours, m.id, now)) for m, u in orgs.members_of(db, org)]
+    proved = phone_verify.own_numbers(db, [u.id for _, u, _ in people])
     return {
         "name": orgs.org_name(org, ws.account),
         "named": bool(org.name),
@@ -2550,7 +2606,7 @@ async def get_org(person: User = Depends(get_person), db: Session = Depends(get_
                 "you": u.id == person.id,
                 # Which of their own alerts are on, not where they go.
                 "email_on": m.email_on and not m.muted,
-                "sms_on": m.sms_on and not m.muted,
+                "sms_on": m.sms_on and not m.muted and (str(u.id), m.alert_phone) in proved,
                 "joined_at": m.joined_at.isoformat() if m.joined_at else None,
                 "on_duty_until": working.until.isoformat() if working.on else None,
                 "working": working.json(),
@@ -2861,6 +2917,7 @@ async def leave_org(person: User = Depends(get_person), db: Session = Depends(ge
     _, member = _own_membership(db, person)
     schedule.forget(db, ws.org.id, member.id)
     orgs.drop_claims(db, ws.account.id, person.id)
+    phone_verify.forget_member(db, person.id)
     db.delete(member)
     activity.record(db, ws.org.id, "left", person)
     db.commit()
@@ -2903,6 +2960,7 @@ async def remove_member(member_id: str, person: User = Depends(get_person), db: 
     activity.record(db, member.org_id, "removed", person, about=orgs.person_name(them))
     schedule.forget(db, member.org_id, member.id)
     orgs.drop_claims(db, ws.account.id, member.user_id)
+    phone_verify.forget_member(db, member.user_id)
     db.delete(member)
     db.commit()
     return {"message": "Removed"}
@@ -2917,7 +2975,9 @@ def _own_membership(db, person):
 
 def _my_alerts_json(db, ws, member) -> dict:
     tier = get_user_tier(ws.account, db)
-    return {**orgs.prefs_of(member, ws.person), "channels": [c for c in ("email", "sms") if c in send_channels_for_tier(tier)]}
+    return {**orgs.prefs_of(member, ws.person), "channels": [c for c in ("email", "sms") if c in send_channels_for_tier(tier)],
+            # Until it is, nothing is texted to it.
+            "phone_verified": phone_verify.is_verified(db, ws.person.id, member.alert_phone)}
 
 
 @app.get("/api/org/my-alerts")
@@ -2937,6 +2997,40 @@ async def save_my_alerts(body: dict, person: User = Depends(get_person), db: Ses
     return _my_alerts_json(db, ws, member)
 
 
+def _text_me(db, member, phone: str) -> None:
+    """This person proved the number: their own alert texts go to it from now on."""
+    member.alert_phone, member.sms_on = phone_verify.normal(phone), True
+    db.commit()
+
+
+@app.post("/api/org/my-alerts/phone/code")
+async def send_my_phone_code(body: dict, person: User = Depends(get_person), db: Session = Depends(get_db)):
+    """Text this person a code, to prove the number they typed is theirs.
+    Their alerts move to it only once the code comes back. `verified`: they
+    proved it before, so none was needed and they go there now."""
+    ws, member = _own_membership(db, person)
+    _needs_texts(db, ws.account)
+    try:
+        done = await phone_verify.send_code(db, person.id, person.id, body.get("phone"))
+    except phone_verify.PhoneError as e:
+        raise _org_error(e)
+    if done:
+        _text_me(db, member, body.get("phone"))
+    return {"verified": done, "resend_in": phone_verify.RESEND_SECONDS}
+
+
+@app.post("/api/org/my-alerts/phone/verify")
+async def verify_my_phone(body: dict, person: User = Depends(get_person), db: Session = Depends(get_db)):
+    ws, member = _own_membership(db, person)
+    _needs_texts(db, ws.account)
+    try:
+        phone = phone_verify.check_code(db, person.id, person.id, body.get("phone"), body.get("code"))
+    except phone_verify.PhoneError as e:
+        raise _org_error(e)
+    _text_me(db, member, phone)
+    return {"verified": True}
+
+
 @app.post("/api/org/my-alerts/test")
 @limiter.limit("5/minute")
 async def test_my_alerts(request: Request, body: dict, person: User = Depends(get_person), db: Session = Depends(get_db)):
@@ -2949,6 +3043,8 @@ async def test_my_alerts(request: Request, body: dict, person: User = Depends(ge
     to = {"email": ("to_email", prefs["email"]), "sms": ("to_phone", prefs["phone"])}[kind]
     if not to[1]:
         raise HTTPException(status_code=400, detail="Add your mobile number first.")
+    if kind == "sms" and not prefs["phone_verified"]:
+        raise HTTPException(status_code=409, detail=phone_verify.NOT_VERIFIED)
     if not await tracker.send_test_notification(Integration(type=kind, config={to[0]: to[1]})):
         raise HTTPException(status_code=502, detail="The test didn't go through. Check the address or number.")
     return {"message": "Test sent"}
@@ -4027,6 +4123,7 @@ async def root():
 # ── Twilio SMS webhook — STOP + command handler ───────────────────────────────
 
 TWILIO_STOP_WORDS = {"stop", "stopall", "unsubscribe", "cancel", "end", "quit"}
+TWILIO_START_WORDS = {"start", "unstop", "yes"}
 
 def _twiml_reply(msg: str) -> Response:
     safe = msg.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
@@ -4074,11 +4171,13 @@ def _config_phone(config) -> str:
     return _phone_norm(config.get("to_phone") if isinstance(config, dict) else None)
 
 def _find_user_by_phone(phone: str, db: Session):
-    """Find a user whose personal SMS integration matches this phone."""
+    """Find a user whose personal SMS integration matches this phone. Only
+    where the number was verified: typing it in gives nobody a say."""
     norm = _phone_norm(phone)
+    proved = phone_verify.holders(db, norm, shared=True)
     integrations = db.query(Integration).filter(Integration.type == "sms", Integration.enabled == True).all()
     for intg in integrations:
-        if _config_phone(intg.config) == norm:
+        if _config_phone(intg.config) == norm and str(intg.user_id) in proved:
             return db.query(User).filter(User.id == intg.user_id).first()
     # A member's own number: the account they get alerts about.
     return orgs.account_by_phone(db, norm)
@@ -4116,15 +4215,16 @@ def _sms_sender(from_number: str, db: Session):
     """Who texted, and the account they work in. A person's own number (from
     Organization) is that person. The number on an account's shared text
     channel is nobody in particular (person None): it may answer alerts and
-    ask, not claim or go on duty in anyone's name. A number that two
-    accounts gave is SMS_AMBIGUOUS: numbers are not verified, so nobody can
-    take over another's by typing it in. Two people in one account who gave
-    the same number are nobody in particular too."""
+    ask, not claim or go on duty in anyone's name. Only verified numbers
+    count (phone_verify.py), and a number is one person's at a time. It is
+    SMS_AMBIGUOUS when that person proved it for two accounts: their own
+    alerts in one and the shared channel of another."""
     norm = _phone_norm(from_number)
     found = orgs.members_by_phone(db, norm)
+    proved = phone_verify.holders(db, norm, shared=True)
     shared = {
         str(intg.user_id) for intg in db.query(Integration).filter(Integration.type == "sms", Integration.enabled == True).all()  # noqa: E712
-        if _config_phone(intg.config) == norm
+        if _config_phone(intg.config) == norm and str(intg.user_id) in proved
     }
     accounts = {str(account.id) for _, _, account in found} | shared
     if len(accounts) > 1:
@@ -4138,7 +4238,7 @@ def _sms_sender(from_number: str, db: Session):
         member, person, _ = found[0]
         ws = orgs.workspace(db, person)
         return SimpleNamespace(person=person, account=account, org=ws.org, role=ws.role, member=member)
-    # Only the shared channel has it, or several people in the account gave it.
+    # Only the shared channel has it.
     return SimpleNamespace(person=None, account=account, org=orgs.org_of(db, account), role="channel", member=None)
 
 
@@ -4263,9 +4363,17 @@ async def twilio_sms_webhook(request: Request, db: Session = Depends(get_db)):
                 integration.enabled = False
                 disabled += 1
         disabled += orgs.stop_texts(db, norm)
+        # Verified or not: it is not verified from now on, and gets no codes either.
+        phone_verify.stopped(db, norm)
+        db.commit()
         if disabled:
-            db.commit()
-            logger.info(f"Disabled {disabled} SMS integration(s) for {from_number} via STOP")
+            logger.info(f"Disabled {disabled} SMS integration(s) via STOP")
+        return _twiml_empty()
+
+    # Twilio answers these itself. The number may be sent a code again.
+    if body_lower in TWILIO_START_WORDS:
+        phone_verify.started(db, _phone_norm(from_number))
+        db.commit()
         return _twiml_empty()
 
     sender = _sms_sender(from_number, db)
