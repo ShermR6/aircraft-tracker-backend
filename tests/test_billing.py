@@ -218,3 +218,40 @@ def test_who_is_in_somebody_elses_organization():
     join()
     assert member_of("OTHER@example.com") == "pilot"
     assert member_of(EMAIL) is None and member_of("nobody@example.com") is None
+
+
+@pytest.mark.parametrize("flag", [True, False])
+def test_an_ended_pro_plan_leaves_nothing_a_customer_can_use_through_the_receiver(monkeypatch, flag):
+    """Pro used to switch ground_station_enabled on by itself, and nothing says
+    whether it was that, the paid add-on or a grant by hand. So it is left
+    alone when the plan ends. That is only safe while the flag on its own gives
+    no alerts, no positions and no tracking: this is what holds it to that."""
+    client.post("/api/licenses/provision", headers=SECRET, json={"license_key": KEY, "tier": "pro", "email": EMAIL})
+    user().ground_station_enabled = flag
+    db.commit()
+    api._integration("discord")
+    api._integration("sms")
+    fix = {"a00001": {"lat": 33.2, "lon": -97.2, "altitude": 1500, "speed": 80, "heading": 180, "on_ground": False}}
+
+    sent = []
+
+    async def fake_send(integration, message):
+        sent.append(integration.type)
+        return True
+    monkeypatch.setattr(main.tracker, "send_via_integration", fake_send)
+
+    def receiver_reports():
+        call(USER_ID, "POST", "/api/ground/positions", {"positions": fix})
+        return call(USER_ID, "POST", "/api/ground/ingest", {"type": "landing", "tail": "N1FP"})
+
+    # While the plan runs, all of it works (so the checks below can fail).
+    assert receiver_reports().json()["alerts_sent"] == 2 and sorted(sent) == ["discord", "sms"]
+    assert [a["tail_number"] for a in call(USER_ID, "GET", "/api/aircraft/live").json()] == ["N1FP"]
+
+    sent.clear()
+    end()
+    res = receiver_reports()
+    assert (res.status_code == 403) if not flag else (res.json()["alerts_sent"] == 0)
+    assert sent == [] and not tracked()
+    assert call(USER_ID, "GET", "/api/aircraft/live").json() == []
+    assert call(USER_ID, "POST", "/api/aircraft", {"tail_number": "N2FP", "icao24": "a00002"}).status_code == 402
