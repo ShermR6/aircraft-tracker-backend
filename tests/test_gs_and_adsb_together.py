@@ -565,6 +565,19 @@ def test_live_map_uses_the_receiver_when_it_is_newer(monkeypatch):
     assert row["distance_nm"] < 0.5
 
 
+def test_live_map_corrects_the_receivers_altitude_for_the_pressure(monkeypatch):
+    _setup(monkeypatch, rings=(10, 2))
+    _gs.ground_last_fix.pop(UID, None)
+    monkeypatch.setattr(tracker_mod.pressure, "correction_ft", lambda lat, lon: -250.0)
+    fix = {"lat": LAT0 + 3 / 60, "lon": LON0, "altitude": 2000, "speed": 90, "heading": 180, "on_ground": False}
+    for extra, shown in (({}, 1750), ({"alt_baro": 2000}, 1750),
+                         ({"alt_baro": None}, 2000),        # no altitude heard: the field's, not a reading
+                         ({"on_ground": True}, 2000)):
+        _gs.ground_last_fix[UID] = {ICAO: ({**fix, **extra}, datetime.utcnow())}
+        assert _live()["altitude_ft_msl"] == shown, extra
+    _gs.ground_last_fix.pop(UID, None)
+
+
 def test_live_map_holds_the_runway_position_through_a_receiver_gap(monkeypatch):
     _setup(monkeypatch, rings=(10, 2))
     _gs.ground_last_fix.pop(UID, None)

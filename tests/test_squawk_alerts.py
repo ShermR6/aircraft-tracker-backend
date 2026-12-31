@@ -69,6 +69,7 @@ def test_texts_go_out_beyond_the_monthly_allowance(outbox, monkeypatch):  # noqa
     o.fleet()
     o.join()
     o.call(o.OWNER, "POST", "/api/integrations", {"type": "sms", "config": {"to_phone": "+19405551234"}, "enabled": True})
+    o.prove(o.OWNER, "+19405551234", shared=True)
     o.prefs(sms_on=True, phone="+19405550002")
     o.fire()
     assert outbox == []

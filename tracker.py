@@ -2328,11 +2328,13 @@ class CloudAircraftTracker:
             if isinstance(cloud_at, datetime) and cloud_at + (datetime.utcnow() - datetime.now()) > gp_at:
                 continue   # the network has heard it more recently
             tail = tracker.aircraft_to_track[icao24]
-            alt_baro = gp.get('altitude', field_elev)
-            alt_msl = float(alt_baro) if alt_baro else field_elev
+            on_ground = gp.get('on_ground', False)
+            alt_msl = float(gp.get('altitude') or field_elev)
+            if not on_ground and gp.get('altitude') and gp.get('alt_baro', 0) is not None:
+                # Off by the day's pressure, like every altitude a transponder sends.
+                alt_msl, _ = _corrected(alt_msl, lat, lon, tracker.config['airspace'])
             alt_agl = max(0, alt_msl - field_elev)
             distance = tracker.haversine_distance(center_lat, center_lon, lat, lon)
-            on_ground = gp.get('on_ground', False)
             fields = {
                 'latitude': lat,
                 'longitude': lon,
