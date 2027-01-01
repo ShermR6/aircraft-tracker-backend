@@ -116,6 +116,16 @@ def _record(owner, icao24, tail, at, lat, lon, alt_ft, speed_kt, track, on_groun
     f["dirty"] = True
 
 
+def recent(owner: str, icao24: str, seconds: float) -> List[list]:
+    """The last `seconds` of the flight an aircraft is on, oldest first."""
+    f = _open.get((str(owner), str(icao24).lower()))
+    pts = f["points"] if f else []
+    i = len(pts)
+    while i and pts[i - 1][0] >= pts[-1][0] - seconds:
+        i -= 1
+    return pts[i:]
+
+
 def _ended(f: dict, t: float) -> bool:
     if t - f["last"] >= SILENCE_ENDS_FLIGHT.total_seconds():
         return True

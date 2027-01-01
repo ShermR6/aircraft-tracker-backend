@@ -32,6 +32,7 @@ import flight_phase
 import pressure
 import pressure_history
 import quiet_hours
+import runways
 import squawk
 import tracker_memory
 from arrivals import rearm_at
@@ -40,6 +41,10 @@ from models import read_optional_column
 import orgs
 import phone_verify
 from plans import live_license, plan_tier, sms_limit, sms_over_limit, sms_sent_this_month, tracked_aircraft_limit
+
+
+# {runway} with what leads up to it: " – {runway}", " on {runway}", " ({runway})".
+NO_RUNWAY = re.compile(r'[ \t]*(?:\(\{runway\}\)|(?:[–—|,:-]|\b(?:on|at|using|via|from)\b)?[ \t]*(\*\*|)\{runway\}\1)', re.I)
 
 
 def _is_safe_public_url(url: str) -> bool:
@@ -499,6 +504,8 @@ class UserTracker:
                                                 config.get('airport_code'))
         chosen = config.get('away_airports') if config.get('away_field_alerts') else None
         airspace['away'] = [a for a in map(airports.details, sorted(chosen or ())) if a]
+        airspace['runways'] = (runways.at_airport((airspace['airport'] or {}).get('ident'))
+                               or runways.from_config(airspace.get('runway_info')))
 
         # State tracking
         self.aircraft_state = {}
@@ -565,6 +572,23 @@ class UserTracker:
         if ident and self.config.get('away_field_alerts') and ident.upper() in self.config.get('away_airports', ()):
             return True, ident
         return False, None
+
+    def runway_used(self, aircraft_id: str, field: Optional[str], taking_off: bool) -> Optional[str]:
+        """The runway of the landing or takeoff just seen at `field` (None: the
+        account's own), like "18L", or None when the flight does not show it
+        (runways.py). Never stops an alert."""
+        try:
+            airspace = self.config['airspace']
+            away = next((a for a in airspace.get('away') or () if a['ident'] == field), None) if field else None
+            at = away or {'lat': airspace['center_lat'], 'lon': airspace['center_lon']}
+            return runways.used(
+                flight_history.recent(self.user_id, aircraft_id, runways.LOOK_BACK_SECONDS),
+                runways.at_airport(field) if field else airspace.get('runways'), taking_off,
+                float(away['elevation_ft'] or 0) if away else _field_elevation(airspace),
+                pressure.correction_ft(at['lat'], at['lon']) or 0.0)
+        except Exception as e:
+            print(f"Runway not worked out ({type(e).__name__}: {e})")
+            return None
 
     def should_notify(self, event_type: str, aircraft_id: str) -> bool:
         """Check if enough time has passed since last notification (cooldown)"""
@@ -844,6 +868,7 @@ class UserTracker:
                     'distance': distance_nm,
                     'altitude': altitude_msl_ft,
                     'speed': aircraft_data.get('velocity') or 0,
+                    'runway': self.runway_used(aircraft_id, field, True),
                     'time': datetime.now(),
                 })
             self.aircraft_state[aircraft_id]['landed'] = False
@@ -868,7 +893,7 @@ class UserTracker:
                     'tail': callsign,
                     'distance': distance_nm,
                     'altitude': altitude_msl_ft,
-                    'heading': aircraft_data.get('heading') or aircraft_data.get('track') or 0,
+                    'runway': self.runway_used(aircraft_id, field, False),
                     'time': datetime.now(),
                 })
                 if aircraft_id not in self.aircraft_state:
@@ -931,7 +956,7 @@ class UserTracker:
             'tail': self.aircraft_to_track.get(aircraft_id),
             'distance': fix.nm,
             'altitude': state.get('altitude_msl', 0),
-            'heading': state.get('heading') or 0,
+            'runway': self.runway_used(aircraft_id, field, False),
             'time': datetime.now(),
         }]
 
@@ -1028,6 +1053,7 @@ class CloudAircraftTracker:
                 'approach_corridor_enabled': airport_config.approach_corridor_enabled or False,
                 'approach_runway_heading': airport_config.approach_runway_heading,
                 'approach_runway_headings': runway_headings,
+                'runway_info': airport_config.runway_info,
             },
             'airport_code': airport_config.airport_code or '',
             'away_field_alerts': away_field_alerts,
@@ -1946,7 +1972,7 @@ class CloudAircraftTracker:
 
         templates = {
             'landing': '✅ **{tail_number}** has landed at **{airport}** – {runway}',
-            'takeoff': '🛫 **{tail_number}** – takeoff from **{airport}**\nAlt {altitude}ft MSL, {speed}kts',
+            'takeoff': '🛫 **{tail_number}** – takeoff from **{airport}** – {runway}\nAlt {altitude}ft MSL, {speed}kts',
         }
         if normalized in templates:
             return templates[normalized]
@@ -1968,14 +1994,10 @@ class CloudAircraftTracker:
             threshold = alert_type.replace('nm', '')
         else:
             threshold = f"{notification.get('distance', 0):.1f}"
-        hdg = notification.get('heading')
-        if hdg is not None:
-            rwy_num = round(float(hdg) / 10) % 36
-            if rwy_num == 0:
-                rwy_num = 36
-            runway = f"Runway {rwy_num:02d}"
-        else:
-            runway = ""
+        runway = f"Runway {notification['runway']}" if notification.get('runway') else ""
+        if not runway:
+            # Not known: nothing is said about it, and no dash or "on" is left over.
+            template = NO_RUNWAY.sub('', template)
 
         try:
             return template.format(
