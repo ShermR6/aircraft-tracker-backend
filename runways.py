@@ -108,6 +108,27 @@ def ends(rows) -> tuple:
     return tuple(out)
 
 
+def of_field(ident: Optional[str], runway_info=None) -> tuple:
+    """The runway ends of an account's own field: the known airport's, else the
+    ones saved with it."""
+    return at_airport(ident) or from_config(runway_info)
+
+
+def outlines(e_all) -> list:
+    """The corridors as the map draws them, one for each runway with both of
+    its ends: [{"runway": "18L/36R", "outline": four [lon, lat] corners}]."""
+    out = []
+    for e, far in zip(e_all[::2], e_all[1::2]):
+        corners = []
+        for along, across in ((-FINAL_NM, -e["left"]), (-FINAL_NM, e["right"]),
+                              (e["length"] + FINAL_NM, e["right"]), (e["length"] + FINAL_NM, -e["left"])):
+            x = e["x"] + along * e["ux"] + across * e["uy"]
+            y = e["y"] + along * e["uy"] - across * e["ux"]
+            corners.append([round(e["lon0"] + x / e["wide"], 6), round(e["lat0"] + y / 60, 6)])
+        out.append({"runway": f"{e['ident']}/{far['ident']}", "outline": corners})
+    return out
+
+
 def _across(e: dict, x: float, y: float) -> float:
     """How far right of the centreline, flying the way this end is landed on."""
     return (x - e["x"]) * e["uy"] - (y - e["y"]) * e["ux"]

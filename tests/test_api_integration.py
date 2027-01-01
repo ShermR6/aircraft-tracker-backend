@@ -231,6 +231,7 @@ def test_desktop_style_config_never_sets_a_heading_list():
     payload = dict(AIRPORT, approach_corridor_enabled=True, approach_runway_heading=180)
     assert client.post("/api/airport/config", json=payload).status_code == 200
     cfg = client.get("/api/airport/config").json()
+    assert [c["runway"] for c in cfg["runway_corridors"]] == ["18L/36R", "18R/36L"]
     assert cfg["approach_runway_heading"] == 180
     assert cfg["approach_runway_headings"] is None
     # ...and again on update

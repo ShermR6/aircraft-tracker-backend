@@ -152,3 +152,12 @@ def test_recent_positions_of_a_flight():
         assert flight_history.recent("u9", "def", 120) == []
     finally:
         del flight_history._open[("u9", "abc")]
+
+
+def test_outlines_for_the_map():
+    assert [o["runway"] for o in rw.outlines(DTO)] == ["18L/36R", "18R/36L"]
+    assert len(rw.outlines(DFW)) == 7 and rw.outlines(()) == []
+    for o, e in zip(rw.outlines(DTO), DTO[::2]):
+        xy = [((lon - e["lon0"]) * e["wide"], (lat - e["lat0"]) * 60) for lon, lat in o["outline"]]
+        assert [round(rw._along(e, *p), 2) for p in xy] == [-5, -5, round(e["length"] + 5, 2), round(e["length"] + 5, 2)]
+        assert [round(rw._across(e, *p), 2) for p in xy] == [round(x, 2) for x in (-e["left"], e["right"], e["right"], -e["left"])]

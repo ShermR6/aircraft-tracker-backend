@@ -504,8 +504,7 @@ class UserTracker:
                                                 config.get('airport_code'))
         chosen = config.get('away_airports') if config.get('away_field_alerts') else None
         airspace['away'] = [a for a in map(airports.details, sorted(chosen or ())) if a]
-        airspace['runways'] = (runways.at_airport((airspace['airport'] or {}).get('ident'))
-                               or runways.from_config(airspace.get('runway_info')))
+        airspace['runways'] = runways.of_field((airspace['airport'] or {}).get('ident'), airspace.get('runway_info'))
 
         # State tracking
         self.aircraft_state = {}

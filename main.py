@@ -53,6 +53,7 @@ import flight_calendars
 import flights
 import flights_api
 import quiet_hours
+import runways
 import schedule
 import orgs
 from models import User, License, Aircraft, AlertSetting, Integration, AirportConfig, SavedLocation, Team, TeamMember, TeamChannel, TeamAircraft, TeamAirportConfig, TeamAlertSetting, TeamInviteToken, TeamRole, AircraftClaim, TeamShift, TeamShiftMember, TeamDutyOverride, ExpectedArrival, EscalationConfig, AlertEscalation
@@ -68,7 +69,7 @@ from schemas import (
     TeamInviteCreate, TeamActivateInviteRequest, TeamRoleCreate, TeamRoleUpdate, AssignMemberRoleRequest
 )
 from tracker import CloudAircraftTracker
-from airports import clean_idents
+from airports import at_field, clean_idents
 from alert_rules import (
     PLAN_CHANNELS, send_channels_for_tier, routed_integrations, clean_routing, prune_routing, switched_off, ring_types,
     clean_headings, reconcile_headings, clean_gs_stats,
@@ -2223,6 +2224,9 @@ async def get_airport_config(
         "polling_interval_seconds": config.radius_nm or "10",
         "alert_distances_nm": config.alert_distances_nm,
         "runway_info": config.runway_info,
+        # The strips that decide which runway an alert names, for the Live Map.
+        "runway_corridors": runways.outlines(runways.of_field(
+            (at_field(config.latitude, config.longitude, config.airport_code) or {}).get("ident"), config.runway_info)),
         "approach_corridor_enabled": config.approach_corridor_enabled,
         "approach_runway_heading": config.approach_runway_heading,
         "quiet_hours_enabled": config.quiet_hours_enabled,
